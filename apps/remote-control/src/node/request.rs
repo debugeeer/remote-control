@@ -256,8 +256,16 @@ impl Node {
                 host::close_sessions(net::CLOSE_DISCONNECTED);
                 #[cfg(win_mac_desktop)]
                 let privacy = self.sh.privacy.clone();
-                #[cfg(win_mac_desktop)]
-                if privacy.is_active() {
+                #[cfg(all(win_mac_desktop, target_os = "macos"))]
+                if let Some(epoch) = self.sh.privacy.prepare_host_disconnect() {
+                    let _ = std::thread::Builder::new()
+                        .name("privacy-disconnect".into())
+                        .spawn(move || privacy.on_host_disconnect_epoch(epoch));
+                }
+                #[cfg(all(win_mac_desktop, windows))]
+                let stop_cover = privacy.is_active();
+                #[cfg(all(win_mac_desktop, windows))]
+                if stop_cover {
                     let _ = std::thread::Builder::new()
                         .name("privacy-disconnect".into())
                         .spawn(move || privacy.on_host_disconnect());

@@ -30,9 +30,9 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType, SCWindow,
 };
 
-use crate::macmedia::*;
+use crate::{macmedia::*, pipeline::PipeShared};
 
-/// A captured picture: a retained NV12 `CVPixelBuffer` and when it was shown
+/// A captured picture: a retained NV12 or BGRA `CVPixelBuffer` and when it was shown
 /// (host clock, nanoseconds).
 pub struct Frame {
     pub pixels: Cf,
@@ -43,6 +43,13 @@ impl Frame {
     pub fn pixel_buffer(&self) -> CVPixelBufferRef {
         self.pixels.ptr() as CVPixelBufferRef
     }
+
+    fn spec(&self) -> FrameSpec {
+        use objc2_core_video as cv;
+        // The retained, non-null sample buffer image is live for this borrow.
+        let pb = unsafe { &*self.pixel_buffer().cast::<cv::CVPixelBuffer>() };
+        (cv::CVPixelBufferGetWidth(pb), cv::CVPixelBufferGetHeight(pb), cv::CVPixelBufferGetPixelFormatType(pb))
+    }
 }
 
 /// Sound from the system: interleaved f32 samples.
@@ -52,13 +59,136 @@ pub struct Sound {
     pub samples: Vec<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause { Permission, Stopped, Topology, Other }
+
+#[derive(Clone, Debug)]
+enum Failure {
+    Sck { stage: &'static str, domain: String, code: isize },
+    PreflightDenied,
+    StreamStopped,
+}
+
+impl Failure {
+    fn from_error(stage: &'static str, error: &NSError) -> Self {
+        Self::Sck { stage, domain: error.domain().to_string(), code: error.code() }
+    }
+
+    fn cause(&self) -> Cause {
+        use objc2_screen_capture_kit::SCStreamErrorCode as Code;
+        let (domain, code) = match self {
+            Self::PreflightDenied => return Cause::Permission,
+            Self::StreamStopped => return Cause::Stopped,
+            Self::Sck { domain, code, .. } => (domain, *code),
+        };
+        if domain != &unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string() {
+            return Cause::Other;
+        }
+        match Code(code) {
+            Code::UserDeclined | Code::MissingEntitlements => Cause::Permission,
+            Code::UserStopped | Code::SystemStoppedStream => Cause::Stopped,
+            Code::NoDisplayList | Code::NoCaptureSource => Cause::Topology,
+            _ => Cause::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sck { stage, domain, code } => write!(f, "ScreenCaptureKit {stage}: {domain} ({code})"),
+            Self::PreflightDenied => f.write_str("CGPreflightScreenCaptureAccess denied"),
+            Self::StreamStopped => f.write_str("ScreenCaptureKit stream stopped"),
+        }
+    }
+}
+impl std::error::Error for Failure {}
+
+pub(crate) fn cause(e: &anyhow::Error) -> Cause {
+    e.downcast_ref::<Failure>().map_or(Cause::Other, Failure::cause)
+}
+
+pub(crate) fn ensure_permission() -> Result<()> {
+    if !crate::macsys::can_capture_screen() {
+        return Err(Failure::PreflightDenied.into());
+    }
+    Ok(())
+}
+
+// SCK has its own bounded callback timeout. The frame budget can pause or
+// resume during a callback; never retain a snapshot of its old deadline.
+fn time_left(pipe: Option<&PipeShared>, until: Instant) -> Duration {
+    let wait = until.saturating_duration_since(Instant::now());
+    pipe.map_or(wait, |sh| sh.limit(wait))
+}
+
+fn receive<T>(rx: std::sync::mpsc::Receiver<T>, pipe: Option<&PipeShared>, until: Instant, what: &str) -> Result<T> {
+    loop {
+        if pipe.is_some_and(|sh| sh.stop.load(Ordering::Relaxed)) { return Err(Failure::StreamStopped.into()); }
+        let left = time_left(pipe, until);
+        if left.is_zero() { bail!("ScreenCaptureKit {what}: capture deadline elapsed"); }
+        match rx.recv_timeout(left.min(Duration::from_millis(180))) {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if pipe.is_some() { ensure_permission()?; }
+            }
+            Err(e) => bail!("ScreenCaptureKit {what}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn domain_and_code_not_localized_descriptions_classify_capture_errors() {
+    let domain = unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string();
+    let err = |code| Failure::Sck { stage: "test", domain: domain.clone(), code };
+    for code in [-3801, -3803] { assert_eq!(err(code).cause(), Cause::Permission); }
+    for code in [-3817, -3821] { assert_eq!(err(code).cause(), Cause::Stopped); }
+    for code in [-3814, -3815] {
+        assert_eq!(err(code).cause(), Cause::Topology);
+        assert_eq!(Failure::Sck { stage: "test", domain: "Other".into(), code }.cause(), Cause::Other);
+    }
+    assert_eq!(err(-3811).cause(), Cause::Other);
+    assert_eq!(Failure::StreamStopped.cause(), Cause::Stopped);
+    assert_eq!(Failure::PreflightDenied.cause(), Cause::Permission);
+    assert_eq!(time_left(None, Instant::now()), Duration::ZERO);
+}
+
+type FrameSpec = (usize, usize, u32); // width, height, pixel format
+
+#[derive(Default)]
+struct Frames {
+    expected: FrameSpec,
+    latest: Option<Frame>,
+}
+
+impl Frames {
+    fn publish(&mut self, frame: Frame) -> bool {
+        if frame.spec() != self.expected { return false; }
+        self.latest = Some(frame);
+        true
+    }
+
+    fn take(&mut self, config: Config) -> Option<Frame> {
+        if config.spec() != self.expected { return None; }
+        self.latest.take().filter(|f| f.spec() == self.expected)
+    }
+}
+
 #[derive(Default)]
 struct Shared {
-    latest: Mutex<Option<Frame>>,
+    frames: Mutex<Frames>,
     cv: Condvar,
     stopped: AtomicBool,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<Failure>>,
     sound: Mutex<Option<Box<dyn FnMut(Sound) + Send>>>,
+}
+
+impl Shared {
+    // Publish the new filter and discard the old cache in one critical section.
+    // The first matching sample can arrive before SCK's completion handler.
+    fn expect_frames(&self, config: Config) {
+        *self.frames.lock().unwrap() = Frames { expected: config.spec(), latest: None };
+    }
 }
 
 struct Ivars {
@@ -90,7 +220,7 @@ define_class!(
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
             let shared = &self.ivars().shared;
-            *shared.error.lock().unwrap() = Some(error.localizedDescription().to_string());
+            *shared.error.lock().unwrap() = Some(Failure::from_error("stream stopped", error));
             shared.stopped.store(true, Ordering::SeqCst);
             shared.cv.notify_all();
         }
@@ -106,6 +236,7 @@ impl Output {
 
 /// `SCFrameStatusComplete`: a new picture (the others are idle, blank, ...).
 const FRAME_COMPLETE: i64 = 0;
+const FRAME_STOPPED: i64 = 5;
 
 fn frame_status(sb: CMSampleBufferRef) -> Option<i64> {
     unsafe {
@@ -126,8 +257,15 @@ fn frame_status(sb: CMSampleBufferRef) -> Option<i64> {
 
 fn on_screen(shared: &Shared, sb: CMSampleBufferRef) {
     unsafe {
-        if !CMSampleBufferIsValid(sb) || frame_status(sb) != Some(FRAME_COMPLETE) {
-            return;
+        if !CMSampleBufferIsValid(sb) { return; }
+        match frame_status(sb) {
+            Some(FRAME_COMPLETE) => {}
+            Some(FRAME_STOPPED) => {
+                shared.stopped.store(true, Ordering::SeqCst);
+                shared.cv.notify_all();
+                return;
+            }
+            _ => return, // Idle, blank or suspended is not a terminal failure.
         }
         let pb = CMSampleBufferGetImageBuffer(sb);
         if pb.is_null() {
@@ -135,7 +273,8 @@ fn on_screen(shared: &Shared, sb: CMSampleBufferRef) {
         }
         let pts = CMSampleBufferGetPresentationTimeStamp(sb);
         let at_ns = if pts.is_valid() { (pts.seconds() * 1e9) as u64 } else { crate::macsys::host_time_ns() };
-        *shared.latest.lock().unwrap() = Some(Frame { pixels: Cf::retain(pb as CFTypeRef), at_ns });
+        let frame = Frame { pixels: Cf::retain(pb as CFTypeRef), at_ns };
+        if !shared.frames.lock().unwrap().publish(frame) { return; }
     }
     shared.cv.notify_all();
 }
@@ -242,45 +381,35 @@ fn on_sound(shared: &Shared, sb: CMSampleBufferRef) {
 }
 
 /// The displays and windows ScreenCaptureKit may capture now.
-fn shareable_content() -> Result<Retained<SCShareableContent>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Retained<SCShareableContent>, String>>(1);
+fn shareable_content(pipe: Option<&PipeShared>) -> Result<Retained<SCShareableContent>> {
+    let until = Instant::now() + Duration::from_secs(5);
+    if time_left(pipe, until).is_zero() { bail!("capture deadline elapsed"); }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Retained<SCShareableContent>>>(1);
     let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-        let r = if let Some(c) = unsafe { Retained::retain(content) } {
-            Ok(c)
-        } else if let Some(e) = unsafe { error.as_ref() } {
-            Err(e.localizedDescription().to_string())
+        let result = if let Some(e) = unsafe { error.as_ref() } {
+            Err(Failure::from_error("shareable content", e).into())
         } else {
-            Err("no content".into())
+            unsafe { Retained::retain(content) }.ok_or_else(|| anyhow!("no shareable content"))
         };
-        let _ = tx.try_send(r);
+        let _ = tx.try_send(result);
     });
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
-    match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(c)) => Ok(c),
-        Ok(Err(e)) => {
-            if !crate::macsys::can_capture_screen() {
-                crate::macsys::request_capture_screen();
-                bail!(
-                    "this app may not record the screen yet: allow it in System Settings > Privacy & Security > Screen & System Audio Recording ({e})"
-                );
-            }
-            bail!("ScreenCaptureKit: {e}")
-        }
-        Err(_) => bail!("ScreenCaptureKit gave no list of displays within 5 s"),
-    }
+    receive(rx, pipe, until, "content")?
 }
 
-/// Waits for a completion handler that reports only an error.
-fn wait_done(what: &str, f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+/// Every async step shares the same outer deadline; late callbacks never
+/// deliver results into a later attempt's channel.
+fn wait_done(what: &'static str, pipe: Option<&PipeShared>, f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(5);
+    if time_left(pipe, until).is_zero() { bail!("capture deadline elapsed"); }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let block = RcBlock::new(move |error: *mut NSError| {
-        let _ = tx.try_send(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()));
+        let _ = tx.try_send(unsafe { error.as_ref() }.map(|e| Failure::from_error(what, e)));
     });
     f(&block);
-    match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(None) => Ok(()),
-        Ok(Some(e)) => Err(anyhow!("{what}: {e}")),
-        Err(_) => Err(anyhow!("{what}: no answer within 5 s")),
+    match receive(rx, pipe, until, what)? {
+        None => Ok(()),
+        Some(e) => Err(e.into()),
     }
 }
 
@@ -299,12 +428,20 @@ pub struct Config {
     pub bgra: bool,
 }
 
+impl Config {
+    fn spec(self) -> FrameSpec {
+        let format = if self.bgra { crate::encode::PIXEL_BGRA } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange };
+        (self.width as usize, self.height as usize, format)
+    }
+}
+
 fn stream_config(c: Config, sound: bool) -> Retained<SCStreamConfiguration> {
     unsafe {
         let cfg = SCStreamConfiguration::new();
-        cfg.setWidth(c.width as usize);
-        cfg.setHeight(c.height as usize);
-        cfg.setPixelFormat(if c.bgra { crate::encode::PIXEL_BGRA } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange });
+        let (width, height, format) = c.spec();
+        cfg.setWidth(width);
+        cfg.setHeight(height);
+        cfg.setPixelFormat(format);
         cfg.setShowsCursor(false);
         cfg.setScalesToFit(true);
         cfg.setQueueDepth(5);
@@ -339,17 +476,22 @@ unsafe impl Send for Capture {}
 impl Capture {
     /// Starts capturing a display (by CoreGraphics id) or a window.
     pub fn start(target: Target, c: Config) -> Result<Capture> {
-        Self::start_with(target, c, true, None)
+        Self::start_with(target, c, true, None, None)
+    }
+
+    pub(crate) fn start_until(target: Target, c: Config, pipe: &PipeShared) -> Result<Capture> {
+        Self::start_with(target, c, true, None, Some(pipe))
     }
 
     /// System sound only (the main display's stream with a tiny picture).
     pub fn sound(sink: Box<dyn FnMut(Sound) + Send>) -> Result<Capture> {
-        let main = crate::macsys::active_displays().first().copied().ok_or_else(|| anyhow!("no display"))?;
-        Self::start_with(Target::Display(main), Config { width: 2, height: 2, fps: 1, bgra: false }, false, Some(sink))
+        let main = crate::macsys::try_active_displays()?.first().copied().ok_or_else(|| anyhow!("no display"))?;
+        Self::start_with(Target::Display(main), Config { width: 2, height: 2, fps: 1, bgra: false }, false, Some(sink), None)
     }
 
-    fn start_with(target: Target, c: Config, video: bool, sound: Option<Box<dyn FnMut(Sound) + Send>>) -> Result<Capture> {
-        let content = shareable_content()?;
+    fn start_with(target: Target, c: Config, video: bool, sound: Option<Box<dyn FnMut(Sound) + Send>>,
+        pipe: Option<&PipeShared>) -> Result<Capture> {
+        let content = shareable_content(pipe)?;
         let filter = unsafe {
             match target {
                 Target::Display(id) => {
@@ -357,7 +499,7 @@ impl Capture {
                     let d: Retained<SCDisplay> = displays
                         .iter()
                         .find(|d| d.displayID() == id)
-                        .ok_or_else(|| anyhow!("display {id} cannot be captured"))?;
+                        .ok_or(crate::monitors::DisplayPending)?;
                     // The privacy screen's cover is for the people at the Mac, not the controller.
                     let cover = crate::privacy::cover_pid();
                     let hide: Vec<Retained<SCWindow>> = if cover == 0 {
@@ -383,6 +525,7 @@ impl Capture {
             }
         };
         let shared = Arc::new(Shared::default());
+        shared.expect_frames(c);
         let has_sound = sound.is_some();
         *shared.sound.lock().unwrap() = sound;
         let output = Output::new(shared.clone());
@@ -396,56 +539,57 @@ impl Capture {
             // or ScreenCaptureKit logs an error for every dropped frame.
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(out, SCStreamOutputType::Screen, Some(&queue))
-                .map_err(|e| anyhow!("ScreenCaptureKit: {}", e.localizedDescription()))?;
+                .map_err(|e| Failure::from_error("add screen output", &e))?;
             if has_sound {
                 stream
                     .addStreamOutput_type_sampleHandlerQueue_error(out, SCStreamOutputType::Audio, Some(&queue))
-                    .map_err(|e| anyhow!("ScreenCaptureKit sound: {}", e.localizedDescription()))?;
+                    .map_err(|e| Failure::from_error("add sound output", &e))?;
             }
         }
-        wait_done("starting the screen capture", |b| unsafe { stream.startCaptureWithCompletionHandler(Some(b)) })?;
+        if let Err(e) = wait_done("start", pipe, |b| unsafe { stream.startCaptureWithCompletionHandler(Some(b)) }) {
+            // Even a late successful start must not leave an orphan capture.
+            unsafe { stream.stopCaptureWithCompletionHandler(None) };
+            return Err(e);
+        }
         Ok(Capture { stream, output, _queue: queue, shared, config: c, last: None, sound: has_sound, video })
     }
 
-    /// Another picture size or frame rate, without starting again.
     /// The system stopped the stream (display gone, permission withdrawn, …).
     pub fn stopped(&self) -> bool {
         self.shared.stopped.load(Ordering::SeqCst)
     }
 
-    pub fn reconfigure(&mut self, c: Config) -> Result<()> {
+    pub(crate) fn check_running(&self) -> Result<()> {
+        if self.stopped() {
+            if let Some(e) = self.shared.error.lock().unwrap().clone() { return Err(e.into()); }
+            return Err(Failure::StreamStopped.into());
+        }
+        Ok(())
+    }
+
+    /// True only when a successful update invalidated the old picture cache.
+    pub(crate) fn reconfigure(&mut self, c: Config, pipe: &PipeShared) -> Result<bool> {
+        self.check_running()?;
         if c == self.config {
-            return Ok(());
+            return Ok(false);
         }
         let cfg = stream_config(c, self.sound);
-        wait_done("changing the screen capture", |b| unsafe { self.stream.updateConfiguration_completionHandler(&cfg, Some(b)) })?;
-        self.config = c;
-        // Pictures of the old size are of no use to an encoder of the new size.
         self.last = None;
-        *self.shared.latest.lock().unwrap() = None;
-        Ok(())
+        self.shared.expect_frames(c);
+        wait_done("update", Some(pipe), |b| unsafe { self.stream.updateConfiguration_completionHandler(&cfg, Some(b)) })?;
+        self.config = c;
+        Ok(true)
     }
 
     /// Waits up to `wait` for a new picture; `Ok(true)` when there is one
     /// (then in `last`).
     pub fn grab(&mut self, wait: Duration) -> Result<bool> {
         let deadline = Instant::now() + wait;
-        let mut g = self.shared.latest.lock().unwrap();
+        let mut g = self.shared.frames.lock().unwrap();
         loop {
-            if self.shared.stopped.load(Ordering::SeqCst) {
-                let e = self.shared.error.lock().unwrap().clone().unwrap_or_else(|| "stopped".into());
-                bail!("the screen capture stopped: {e}");
-            }
-            if let Some(f) = g.take() {
+            self.check_running()?;
+            if let Some(f) = g.take(self.config) {
                 drop(g);
-                // ScreenCaptureKit may hand over the previous size for a frame
-                // or two after a change.
-                let pb = f.pixel_buffer();
-                let (w, h) = unsafe { (CVPixelBufferGetWidth(pb) as u32, CVPixelBufferGetHeight(pb) as u32) };
-                if (w, h) != (self.config.width, self.config.height) {
-                    g = self.shared.latest.lock().unwrap();
-                    continue;
-                }
                 self.last = Some(f);
                 return Ok(true);
             }
@@ -458,10 +602,46 @@ impl Capture {
     }
 }
 
+#[test]
+fn update_keeps_the_first_new_picture_and_rejects_late_old_buffers() {
+    // Real in-memory pixel buffers; no screen access or live SCK stream.
+    fn frame(config: Config, at_ns: u64) -> Frame {
+        let (w, h, format) = config.spec();
+        let mut pb = std::ptr::null_mut();
+        let status = unsafe { CVPixelBufferCreate(std::ptr::null(), w, h, format, std::ptr::null(), &mut pb) };
+        assert_eq!(status, 0);
+        assert!(!pb.is_null());
+        Frame { pixels: Cf(pb), at_ns }
+    }
+
+    let shared = Shared::default();
+    let old = Config { width: 64, height: 48, fps: 30, bgra: false };
+    let new = Config { bgra: true, ..old };
+    shared.expect_frames(old);
+    assert!(shared.frames.lock().unwrap().publish(frame(old, 1)));
+    shared.expect_frames(new);
+    let mut frames = shared.frames.lock().unwrap();
+    assert!(frames.latest.is_none());
+    assert!(frames.publish(frame(new, 2))); // ahead of update completion
+    let stale_frames = [old, Config { width: 32, ..new }, Config { height: 32, ..new }];
+    for stale in stale_frames {
+        assert!(!frames.publish(frame(stale, 3)));
+    }
+    assert!(frames.take(old).is_none()); // an outdated reader cannot consume the new frame
+    assert_eq!(frames.take(new).unwrap().at_ns, 2);
+    // The reader also checks the buffer itself, even if the writer was bypassed.
+    for stale in stale_frames {
+        frames.latest = Some(frame(stale, 4));
+        assert!(frames.take(new).is_none());
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         let _ = &self.output;
-        let _ = wait_done("stopping the screen capture", |b| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(b)) });
+        // Stop immediately. Never append another five seconds to a terminal
+        // failure or a recovery deadline while tearing down the old stream.
+        unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
         let _ = self.video;
     }
 }
@@ -485,7 +665,7 @@ pub fn window_png(id: u32, max_w: u32, max_h: u32) -> Option<Vec<u8>> {
         {
             return Some(c.clone());
         }
-        let c = shareable_content().ok()?;
+        let c = shareable_content(None).ok()?;
         *slot = Some((Instant::now(), c.clone()));
         Some(c)
     })?;

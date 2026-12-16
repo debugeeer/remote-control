@@ -497,13 +497,7 @@ impl Node {
 
     #[cfg(win_mac_desktop)]
     fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
-        #[cfg(windows)]
         let restore = self.sh.privacy.shutdown(os_shutdown);
-        #[cfg(target_os = "macos")]
-        let restore = {
-            self.sh.privacy.shutdown(os_shutdown);
-            Ok(())
-        };
         shutdown_displays_after_privacy(restore, || {
             if let Some(vd) = &self.sh.vdisplay {
                 vd.shutdown(keep_persistent);
@@ -520,7 +514,7 @@ fn shutdown_displays_after_privacy(restore: Result<()>, shutdown: impl FnOnce())
     }
 }
 
-#[cfg(all(test, windows, feature = "desktop"))]
+#[cfg(all(test, win_mac_desktop))]
 #[test]
 fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
     let mut calls = 0;

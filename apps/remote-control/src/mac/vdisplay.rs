@@ -1,7 +1,7 @@
 //! macOS: no virtual display driver yet (SudoVDA is Windows only). The types
 //! and limits are the ones `vdisplay.rs` uses, so the shared code (settings,
-//! the viewer's menus, the protocol) is the same; the manager reports the
-//! driver as not installed and refuses to create displays.
+//! the viewer's menus, the protocol) is the same. Unsupported is not an
+//! installable driver or an authoritative snapshot of zero displays.
 
 #![allow(dead_code)]
 
@@ -267,8 +267,32 @@ pub struct RestoreOutcome {
     pub error: Option<String>,
 }
 
-fn unsupported() -> anyhow::Error {
-    anyhow::anyhow!(crate::i18n::tr("这台 Mac 暂不支持虚拟屏", "Virtual displays are not supported on this Mac yet"))
+/// The compatibility enum cannot represent Unsupported. It must never
+/// turn into an installation failure on the desktop control stream.
+#[derive(Debug)]
+pub(crate) struct Unsupported;
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::tr("这台 Mac 不支持受管虚拟屏", "Managed virtual displays are unsupported on macOS"))
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
+pub(crate) fn unsupported() -> anyhow::Error { Unsupported.into() }
+
+pub(crate) fn unsupported_message() -> crate::proto::Msg {
+    crate::proto::Msg::VirtualDisplayError { message: Unsupported.to_string() }
+}
+
+/// The Windows viewer opens a 1280×720 placeholder on a no-display hint.
+/// Set the platform before that hint, without advertising any real source.
+pub(crate) fn no_display_info() -> crate::proto::Msg {
+    crate::proto::Msg::Info {
+        width: 1280, height: 720, encoder: String::new(),
+        streaming: crate::proto::Streaming { host_mac: true, ..Default::default() },
+    }
 }
 
 /// The same API as on Windows; nothing is ever created.
@@ -285,21 +309,22 @@ impl VirtualDisplayManager {
     pub fn set_on_change(&self, _cb: Arc<dyn Fn() + Send + Sync>) {}
 
     pub fn reconcile_displays(&self) -> Result<ReconcileReport> {
-        Ok(ReconcileReport::default())
+        Ok(ReconcileReport { skipped: true, ..Default::default() })
     }
 
     pub fn owned_temporary_snapshot_matched(
         &self,
         _peer_id: &str,
         _requested: &[crate::proto::VdisplaySpec],
-    ) -> Vec<crate::proto::VdisplayMemoryEntry> {
-        Vec::new()
+    ) -> Result<Vec<crate::proto::VdisplayMemoryEntry>, Unsupported> {
+        Err(Unsupported)
     }
 
     pub fn restore_persistent(&self) {}
 
     pub fn driver_state(&self, _fresh: bool) -> DriverState {
-        DriverState::NotInstalled
+        // Legacy local management API only; never serialize this as VDRIVER_FAILED.
+        DriverState::Failed(Unsupported.to_string())
     }
 
     pub fn list(&self) -> Vec<VirtualDisplayInfo> {
@@ -340,12 +365,26 @@ impl VirtualDisplayManager {
     pub fn close_all(&self, _clear_persistent_config: bool) {}
 
     pub fn install_driver(&self) -> Result<()> {
-        bail!("{}", unsupported())
+        Err(unsupported())
     }
 
     pub fn uninstall_driver(&self) -> Result<()> {
-        Ok(())
+        Err(unsupported())
     }
 
     pub fn shutdown(&self, _keep_persistent: bool) {}
+}
+
+#[test]
+fn unsupported_is_not_an_empty_snapshot_or_an_installable_driver() {
+    let vd = VirtualDisplayManager::new(String::new(), PathBuf::new(), None);
+    assert!(matches!(vd.driver_state(true), DriverState::Failed(_)));
+    assert!(matches!(unsupported_message(), crate::proto::Msg::VirtualDisplayError { .. }));
+    assert!(matches!(no_display_info(), crate::proto::Msg::Info { streaming, .. }
+        if streaming.host_mac && !streaming.detached_display_supported && streaming.fps == 0));
+    assert!(matches!(vd.owned_temporary_snapshot_matched("peer", &[]), Err(Unsupported)));
+    assert!(vd.reconcile_displays().unwrap().skipped);
+    let outcome = crate::privacy::PrivacyController::default()
+        .restore_remembered_displays(&vd, "peer", "", &[], || false);
+    assert!(outcome.error.is_some());
 }

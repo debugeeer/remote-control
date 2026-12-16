@@ -24,7 +24,7 @@ use std::{
     ffi::c_void,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -85,7 +85,7 @@ pub(crate) enum PrivacyRequest {
 }
 
 pub(crate) fn confirmed_headless(_vd: Option<&VirtualDisplayManager>) -> Result<bool> {
-    Ok(false)
+    Err(vdisplay::unsupported())
 }
 
 /// A saved custom size without permission to auto-create a headless display
@@ -127,7 +127,7 @@ pub(crate) fn restore_incomplete() -> &'static str {
 }
 
 fn no_virtual_displays() -> anyhow::Error {
-    anyhow!(tr("这台 Mac 暂不支持虚拟屏", "Virtual displays are not supported on this Mac yet"))
+    vdisplay::unsupported()
 }
 
 /// The helper either never started or was confirmed gone before it became ready.
@@ -146,46 +146,227 @@ fn only_a_confirmed_failed_cover_can_reopen_the_same_output_epoch() {
     let epoch = cover_gen();
     let failure = anyhow!("startup timeout").context(CoverNotStarted);
     assert!(output.block());
-    privacy.resume_failed_cover(&anyhow!("unknown child state"), epoch, &output);
-    privacy.resume_failed_cover(&failure, epoch.wrapping_add(1), &output);
+    privacy.resume_failed_cover(&anyhow!("unknown child state"), epoch, &output, 1);
+    privacy.resume_failed_cover(&failure, epoch.wrapping_add(1), &output, 1);
+    privacy.resume_failed_cover(&failure, epoch, &output, 3);
     assert_eq!(output.generation(), 1);
-    privacy.resume_failed_cover(&failure, epoch, &output);
+    privacy.resume_failed_cover(&failure, epoch, &output, 1);
     assert!(output.permits(2));
 }
 
 struct Active {
+    // Immutable for this helper; grace cancellation changes Control::generation.
+    epoch: u64,
     owner_peer_id: String,
     child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
-    /// Stops the pinger.
-    done: Arc<AtomicBool>,
+    // Only the ping thread writes to the pipe. A blocked write must not
+    // monopolize the controller or prevent us from reaping the helper.
+    stop: std::sync::mpsc::Sender<Stop>,
 }
 
-struct Inner {
-    op_lock: Mutex<()>,
-    state: Mutex<Option<Active>>,
-    /// The controller whose "lock on disconnect" waits out its grace period.
-    pending_lock_peer: Mutex<Option<String>>,
-    /// Bumped to cancel a running grace timer.
-    grace_gen: AtomicU64,
+struct Stop {
+    lock_first: bool,
+    written: std::sync::mpsc::Sender<std::io::Result<()>>,
 }
 
-#[derive(Clone)]
-pub struct PrivacyController {
-    inner: Arc<Inner>,
+enum StopGuard {
+    Grace(u64),
+    Active(u64),
 }
 
-impl Default for PrivacyController {
-    fn default() -> Self {
-        PrivacyController {
-            inner: Arc::new(Inner {
-                op_lock: Mutex::new(()),
-                state: Mutex::new(None),
-                pending_lock_peer: Mutex::new(None),
-                grace_gen: AtomicU64::new(0),
-            }),
+#[derive(Default)]
+enum Cover {
+    #[default]
+    Idle,
+    Starting { owner: String, cancelled: bool },
+    Active(Active),
+    Stopping,
+    Unconfirmed { owner: String, child: Child },
+}
+
+#[derive(Default)]
+struct Control {
+    cover: Cover,
+    pending_lock_peer: Option<String>,
+    generation: u64,
+}
+
+impl Control {
+    fn invalidate(&mut self) -> u64 {
+        self.pending_lock_peer = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    // Idle means there is no cover, not that another peer owns the grace timer.
+    fn can_replace_grace(&self, peer: &str) -> bool {
+        self.pending_lock_peer.as_deref().is_none_or(|owner| should_cancel_grace(owner, peer))
+    }
+
+    fn reserve_grace(&mut self, peer: &str, cover: bool) -> Option<u64> {
+        match &self.cover {
+            Cover::Active(a) if cover && a.owner_peer_id == peer => {}
+            Cover::Idle if !cover && self.can_replace_grace(peer) => {}
+            _ => return None,
+        }
+        let epoch = self.invalidate();
+        if !cover { self.pending_lock_peer = Some(peer.into()); }
+        Some(epoch)
+    }
+
+    fn take_lost(&mut self, ping: Option<(u64, bool)>) -> Option<Active> {
+        let Cover::Active(a) = &mut self.cover else { return None; };
+        if ping.is_some_and(|(epoch, _)| epoch != a.epoch) { return None; }
+        if matches!(a.child.try_wait(), Ok(None)) && !ping.is_some_and(|(_, broken)| broken) {
+            return None;
+        }
+        self.invalidate();
+        let Cover::Active(a) = std::mem::replace(&mut self.cover, Cover::Stopping) else { unreachable!() };
+        Some(a)
+    }
+
+    fn connected(&mut self, peer: &str) -> bool {
+        let active = matches!(&self.cover, Cover::Active(a) if should_cancel_grace(&a.owner_peer_id, peer));
+        if active || self.pending_lock_peer.as_deref().is_some_and(|owner| should_cancel_grace(owner, peer)) {
+            self.invalidate();
+        }
+        active
+    }
+
+    fn failed_start(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let cancelled = matches!(self.cover, Cover::Starting { cancelled: true, .. });
+        self.cover = Cover::Idle;
+        // A stop or revocation during startup must never reopen remote output.
+        if cancelled { error } else { error.context(CoverNotStarted) }
+    }
+
+    fn expired(&self, peer: &str, generation: u64) -> bool {
+        self.generation == generation && match &self.cover {
+            Cover::Active(a) => a.owner_peer_id == peer,
+            Cover::Idle => self.pending_lock_peer.as_deref() == Some(peer),
+            _ => false,
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub struct PrivacyController {
+    op_lock: Arc<Mutex<Control>>,
+}
+
+const STOP_BUDGET: Duration = Duration::from_secs(10);
+const REAP_RESERVE: Duration = Duration::from_millis(500);
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+fn send_stop(stop: &std::sync::mpsc::Sender<Stop>, lock_first: bool, deadline: Instant) -> Result<()> {
+    let (written, rx) = std::sync::mpsc::channel();
+    stop.send(Stop { lock_first, written }).map_err(|_| anyhow!("cover writer stopped"))?;
+    rx.recv_timeout(remaining(deadline).min(REAP_RESERVE))
+        .context("cover did not acknowledge pipe write")?.context("writing cover stop")
+}
+
+// try_wait reaps the child on success. Never call unbounded wait(), even
+// after kill: its return value alone cannot prove the helper exited.
+fn reap(
+    child: &mut impl CoverChild,
+    deadline: Instant,
+    mut result: Result<()>,
+) -> (bool, Result<()>) {
+    let mut forced = false;
+    loop {
+        match child.poll() {
+            Ok(Some(success)) => {
+                if !success && result.is_ok() {
+                    result = Err(anyhow!("privacy cover exited without confirming restoration"));
+                }
+                return (true, result);
+            }
+            Err(e) => result = Err(e).context("checking privacy cover exit"),
+            Ok(None) => {}
+        }
+        if !forced && (result.is_err() || remaining(deadline) <= REAP_RESERVE) {
+            forced = true;
+            if let Err(e) = child.terminate() {
+                result = Err(e).context("terminating privacy cover");
+            } else if result.is_ok() {
+                result = Err(anyhow!("privacy cover stop timed out; forced exit"));
+            }
+            continue;
+        }
+        let left = remaining(deadline);
+        if left.is_zero() {
+            return (false, result.context("privacy cover exit not confirmed"));
+        }
+        thread::sleep(left.min(Duration::from_millis(25)));
+    }
+}
+
+trait CoverChild {
+    fn poll(&mut self) -> std::io::Result<Option<bool>>;
+    fn terminate(&mut self) -> std::io::Result<()>;
+}
+
+impl CoverChild for Child {
+    fn poll(&mut self) -> std::io::Result<Option<bool>> {
+        self.try_wait().map(|status| status.map(|s| s.success()))
+    }
+    fn terminate(&mut self) -> std::io::Result<()> { self.kill() }
+}
+
+// Report readiness immediately, but keep the pipe open through the helper's last write.
+fn drain_cover_stdout(
+    stdout: impl std::io::Read,
+    tx: std::sync::mpsc::Sender<std::io::Result<Option<String>>>,
+) -> std::io::Result<u64> {
+    let mut reader = BufReader::new(stdout);
+    let _ = tx.send((&mut reader).lines().next().transpose());
+    std::io::copy(&mut reader, &mut std::io::sink())
+}
+
+fn ready(child: &mut Child, deadline: Instant, cancelled: impl Fn() -> bool) -> Result<std::process::ChildStdin> {
+    let stdout = child.stdout.take().context("no cover stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::Builder::new().name("privacy-cover-out".into()).spawn(move || drain_cover_stdout(stdout, tx))?;
+    let until = deadline.min(Instant::now() + Duration::from_secs(8));
+    let line = loop {
+        if cancelled() { bail!("privacy cover start cancelled"); }
+        match rx.recv_timeout(remaining(until).min(Duration::from_millis(100))) {
+            Ok(line) => break line?.context("cover exited before ready")?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => continue,
+            Err(e) => return Err(e).context("waiting for privacy cover"),
+        }
+    };
+    let count = line.strip_prefix("ready: ").and_then(|s| s.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok()).unwrap_or_default();
+    if count == 0 || child.try_wait()?.is_some() {
+        bail!("privacy cover not ready: {line}");
+    }
+    child.stdin.take().context("no cover stdin")
+}
+
+fn start_ping(control: &Arc<Mutex<Control>>, epoch: u64, mut stdin: std::process::ChildStdin)
+    -> Result<std::sync::mpsc::Sender<Stop>> {
+    let control = Arc::downgrade(control);
+    let (tx, rx) = std::sync::mpsc::channel::<Stop>();
+    thread::Builder::new().name("privacy-ping".into()).spawn(move || loop {
+        match rx.recv_timeout(PING_EVERY) {
+            Ok(Stop { lock_first, written }) => {
+                let _ = written.send(stdin.write_all(if lock_first { b"lock\n" } else { b"off\n" }));
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let broken = stdin.write_all(b"ping\n").is_err();
+                let Some(op_lock) = control.upgrade() else { break; };
+                drop(PrivacyController { op_lock }.checked(Some((epoch, broken))));
+                if broken { break; }
+            }
+            Err(_) => break,
+        }
+    })?;
+    Ok(tx)
 }
 
 impl PrivacyController {
@@ -193,23 +374,57 @@ impl PrivacyController {
         PrivacyController::default()
     }
 
+    // The first observer of a dead helper reserves Stopping. Reap outside
+    // the lock; neither a delayed ping nor a reconnect may adopt its state.
+    fn checked(&self, ping: Option<(u64, bool)>) -> std::sync::MutexGuard<'_, Control> {
+        let mut state = self.op_lock.lock().unwrap();
+        let Some(mut lost) = state.take_lost(ping) else { return state; };
+        drop(state);
+        crate::host::stop_desktops_for_recovery();
+        log!("privacy: helper lost; remote desktop stopped, cover not confirmed");
+        let _ = thread::Builder::new().name("privacy-notice".into()).spawn(|| {
+            let script = tr(
+                r#"display notification "隐私屏意外中断，远程桌面已停止。请检查这台 Mac。" with title "Remote Control""#,
+                r#"display notification "Privacy screen interrupted. Remote desktop stopped. Check this Mac." with title "Remote Control""#,
+            );
+            if !Command::new("/usr/bin/osascript").args(["-e", script]).status().is_ok_and(|s| s.success()) {
+                log!("privacy: local notification unavailable");
+            }
+        });
+        let (gone, _) = reap(&mut lost.child, Instant::now() + REAP_RESERVE, Err(anyhow!("privacy cover lost")));
+        state = self.op_lock.lock().unwrap();
+        if gone { COVER_PID.store(0, Ordering::SeqCst); }
+        COVER_GEN.fetch_add(1, Ordering::SeqCst);
+        state.cover = Cover::Unconfirmed { owner: lost.owner_peer_id, child: lost.child };
+        state
+    }
+
     pub fn is_active(&self) -> bool {
-        self.inner.state.lock().unwrap().is_some()
+        matches!(self.checked(None).cover, Cover::Active(_))
     }
 
-    /// Nothing is left half restored on the Mac (see `recover_if_needed`).
     pub(crate) fn is_recovering(&self) -> bool {
-        false
+        matches!(self.checked(None).cover,
+            Cover::Stopping | Cover::Unconfirmed { .. } | Cover::Starting { cancelled: true, .. })
     }
 
-    /// A controller's desktop session starts: true when the privacy screen is
-    /// already on for it (it came back within the grace period).
-    pub(crate) fn prepare_primary(&self, peer: &str, _trusted: bool) -> Result<bool> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
-            bail!("{}", tr("另一台设备正在使用隐私屏", "Privacy screen belongs to a different controller"));
+    /// Only a confirmed active cover can be reused by its authorized owner.
+    pub(crate) fn prepare_primary(&self, peer: &str, trusted: bool) -> Result<bool> {
+        let mut state = self.checked(None);
+        // A confirmed exit is not confirmation of privacy. Refuse this
+        // handoff; only a fresh connection can start an uncovered session.
+        if let Cover::Unconfirmed { child, .. } = &mut state.cover && child.try_wait()?.is_some() {
+            if COVER_PID.swap(0, Ordering::SeqCst) != 0 { COVER_GEN.fetch_add(1, Ordering::SeqCst); }
+            state.cover = Cover::Idle;
+            bail!("{}", restore_incomplete());
         }
-        Ok(self.on_peer_connected(peer))
+        match &state.cover {
+            Cover::Idle => {}
+            Cover::Active(a) if trusted && a.owner_peer_id == peer => {}
+            Cover::Active(_) => bail!("{}", tr("隐私屏已被占用或未获授权", "Privacy screen busy or not authorized")),
+            _ => bail!("{}", restore_incomplete()),
+        }
+        Ok(state.connected(peer))
     }
 
     /// No remote scaling on the Mac (the host offers no range).
@@ -280,7 +495,7 @@ impl PrivacyController {
         _req: &[VdisplaySpec],
         _cancelled: impl Fn() -> bool,
     ) -> vdisplay::RestoreOutcome {
-        vdisplay::RestoreOutcome { snapshot: Vec::new(), error: None }
+        vdisplay::RestoreOutcome { snapshot: Vec::new(), error: Some(vdisplay::Unsupported.to_string()) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -299,7 +514,7 @@ impl PrivacyController {
     }
 
     pub fn close_display_if_present(&self, _vd: &VirtualDisplayManager, _id: &str, _before: impl FnOnce()) -> Result<Option<VirtualDisplayInfo>> {
-        Ok(None)
+        Err(no_virtual_displays())
     }
 
     pub fn close_display_by_slot(&self, _vd: &VirtualDisplayManager, _slot: u8) -> Result<VirtualDisplayInfo> {
@@ -325,209 +540,341 @@ impl PrivacyController {
         self.cover(peer_id, peer_name).map(Some)
     }
 
-    pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64, output: &crate::video_tx::OutputFence) {
-        if err.is::<CoverNotStarted>() && let Ok(_op) = self.inner.op_lock.try_lock()
-            && cover_gen() == epoch && !self.is_active()
+    pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64,
+        output: &crate::video_tx::OutputFence, blocked: u64) {
+        if err.is::<CoverNotStarted>() && let Ok(state) = self.op_lock.try_lock()
+            && cover_gen() == epoch && matches!(state.cover, Cover::Idle)
         {
-            output.resume();
+            output.resume_verified(blocked, true);
         }
     }
 
     fn cover(&self, peer_id: &str, peer_name: &str) -> Result<String> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
-            if active.owner_peer_id == peer_id {
-                self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-                return Ok(String::new());
+        {
+            let mut state = self.checked(None);
+            match &state.cover {
+                Cover::Active(a) if a.owner_peer_id == peer_id => {
+                    state.invalidate();
+                    return Ok(String::new());
+                }
+                Cover::Idle if state.can_replace_grace(peer_id) => {}
+                Cover::Idle => return Err(anyhow!("another controller has a pending lock").context(CoverNotStarted)),
+                _ => bail!("privacy cover busy or recovery not confirmed"),
             }
-            bail!("{}", tr("另一台设备正在使用隐私屏", "Privacy screen is already active for another controller"));
+            state.invalidate();
+            state.cover = Cover::Starting { owner: peer_id.into(), cancelled: false };
         }
-        let exe = std::env::current_exe().context("this program's path").context(CoverNotStarted)?;
-        let mut child = Command::new(exe)
+        let deadline = Instant::now() + STOP_BUDGET;
+        let spawn = std::env::current_exe().and_then(|exe| Command::new(exe)
             .args(["privacy-cover", "--name", peer_name])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("starting the privacy cover").context(CoverNotStarted)?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("no cover stdout"))?;
-        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| anyhow!("no cover stdin"))?));
-        // The cover says "ready" once its windows are up.
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let _ = thread::Builder::new().name("privacy-cover-out".into()).spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let ready = match rx.recv_timeout(Duration::from_secs(8)) {
-            Ok(l) if l.starts_with("ready") => l,
-            other => {
-                if child.try_wait()?.is_none() {
-                    child.kill().context("stop unready privacy cover")?;
-                    child.wait().context("confirm privacy cover stopped")?;
-                }
-                return Err(anyhow!("{other:?}").context(CoverNotStarted));
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn());
+        let mut child = match spawn {
+            Ok(child) => child,
+            Err(e) => {
+                let error = anyhow::Error::from(e).context("starting the privacy cover");
+                return Err(self.op_lock.lock().unwrap().failed_start(error));
             }
         };
-        COVER_PID.store(child.id(), Ordering::SeqCst);
-        COVER_GEN.fetch_add(1, Ordering::SeqCst);
-        let done = Arc::new(AtomicBool::new(false));
-        {
-            let (stdin, done) = (stdin.clone(), done.clone());
-            let _ = thread::Builder::new().name("privacy-ping".into()).spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    if writeln!(stdin.lock().unwrap(), "ping").is_err() {
-                        break;
+        let started = ready(&mut child, deadline, || {
+            matches!(self.op_lock.lock().unwrap().cover, Cover::Starting { cancelled: true, .. })
+        });
+        let error = {
+            let mut state = self.op_lock.lock().unwrap();
+            match started {
+                Ok(stdin) if matches!(&state.cover, Cover::Starting { owner, cancelled: false } if owner == peer_id) => {
+                    let epoch = state.generation;
+                    match start_ping(&self.op_lock, epoch, stdin) {
+                        Ok(stop) => {
+                            COVER_PID.store(child.id(), Ordering::SeqCst);
+                            COVER_GEN.fetch_add(1, Ordering::SeqCst);
+                            state.cover = Cover::Active(Active { epoch, owner_peer_id: peer_id.into(), child, stop });
+                            return Ok(String::new());
+                        }
+                        Err(e) => e,
                     }
-                    thread::sleep(PING_EVERY);
                 }
-            });
-        }
-        log!("privacy: cover up for {peer_name} ({peer_id}); {ready}");
-        *self.inner.state.lock().unwrap() = Some(Active { owner_peer_id: peer_id.to_string(), child, stdin, done });
-        Ok(String::new())
-    }
-
-    /// Only the current owner's request or revocation may lower its cover.
-    pub fn disable_from_peer(&self, peer: &str, lock_first: bool) -> Result<()> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        if lock_first && !self.is_active() { return Ok(()); }
-        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
-            bail!("仅原主控可关闭隐私屏 / Only the owning controller may disable privacy screen");
-        }
-        self.disable_locked(lock_first)
-    }
-
-    /// Turns the privacy screen off. `lock_first`: the controller left or
-    /// the host stops, so the screen is locked before the cover goes (the
-    /// cover waits for the lock screen); else the cover goes at once.
-    pub fn disable(&self, lock_first: bool) -> Result<()> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        self.disable_locked(lock_first)
-    }
-
-    fn disable_locked(&self, lock_first: bool) -> Result<()> {
-        self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-        let Some(mut active) = self.inner.state.lock().unwrap().take() else { return Ok(()) };
-        active.done.store(true, Ordering::SeqCst);
-        let word = if lock_first { "lock" } else { "off" };
-        let _ = writeln!(active.stdin.lock().unwrap(), "{word}");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match active.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    if lock_first {
-                        lock_screen();
-                    }
-                    let _ = active.child.kill();
-                    let _ = active.child.wait();
-                    break;
-                }
+                Ok(_) => anyhow!("privacy cover start cancelled"),
+                Err(e) => e,
             }
-        }
-        COVER_PID.store(0, Ordering::SeqCst);
-        COVER_GEN.fetch_add(1, Ordering::SeqCst);
-        log!("privacy: cover down{}", if lock_first { " (screen locked first)" } else { "" });
-        Ok(())
+        };
+        let (gone, result) = reap(&mut child, deadline, Err(error));
+        let error = result.expect_err("failed startup cannot become a successful stop");
+        let mut state = self.op_lock.lock().unwrap();
+        if gone { return Err(state.failed_start(error)); }
+        state.cover = Cover::Unconfirmed { owner: peer_id.into(), child };
+        Err(error)
     }
 
-    /// The display a reconnecting owner looks at: `Some("")` (any) while the
-    /// cover is up, as every display is covered.
+    pub fn disable_from_peer(&self, peer: &str, lock_first: bool) -> Result<()> {
+        self.stop(Some(peer), None, lock_first)
+    }
+
+    pub fn disable(&self, lock_first: bool) -> Result<()> {
+        self.stop(None, None, lock_first)
+    }
+
+    fn stop(&self, peer: Option<&str>, guard: Option<StopGuard>, lock_first: bool) -> Result<()> {
+        let deadline = Instant::now() + STOP_BUDGET;
+        let (owner, mut child, stop) = {
+            let mut state = self.op_lock.lock().unwrap();
+            let allowed = match guard {
+                Some(StopGuard::Grace(generation)) => peer.is_some_and(|p|
+                    state.expired(p, generation) && !crate::host::peer_has_desktop(p)),
+                Some(StopGuard::Active(epoch)) => matches!(&state.cover, Cover::Active(a) if a.epoch == epoch),
+                None => true,
+            };
+            if !allowed { return Ok(()); }
+            let owner = match &state.cover {
+                Cover::Idle => {
+                    if peer.is_none_or(|p| state.can_replace_grace(p)) { state.invalidate(); }
+                    return Ok(());
+                }
+                Cover::Stopping => bail!("{}", restore_incomplete()),
+                Cover::Starting { owner, .. } | Cover::Unconfirmed { owner, .. } => owner,
+                Cover::Active(a) => &a.owner_peer_id,
+            };
+            if peer.is_some_and(|p| p != owner) {
+                bail!("仅原主控可关闭隐私屏 / Only the owning controller may disable privacy screen");
+            }
+            state.invalidate();
+            if let Cover::Starting { cancelled, .. } = &mut state.cover {
+                *cancelled = true;
+                bail!("{}", restore_incomplete());
+            }
+            match std::mem::replace(&mut state.cover, Cover::Stopping) {
+                Cover::Active(a) => (a.owner_peer_id, a.child, Some(a.stop)),
+                Cover::Unconfirmed { owner, child } => (owner, child, None),
+                _ => unreachable!(),
+            }
+        };
+        let write = match stop {
+            Some(tx) => send_stop(&tx, lock_first, deadline),
+            None => Err(anyhow!("retrying an unconfirmed cover exit")),
+        };
+        let (gone, result) = reap(&mut child, deadline, write);
+        let mut state = self.op_lock.lock().unwrap();
+        if gone {
+            COVER_PID.store(0, Ordering::SeqCst);
+            COVER_GEN.fetch_add(1, Ordering::SeqCst);
+            state.cover = Cover::Idle;
+        } else {
+            state.cover = Cover::Unconfirmed { owner, child };
+        }
+        result
+    }
+
     pub fn protected_display(&self) -> Option<String> {
         self.is_active().then(String::new)
     }
 
     pub fn lock_error(&self) -> String {
-        String::new()
+        if self.is_recovering() { restore_incomplete().into() } else { String::new() }
     }
 
-    /// `peer_id` connected: a grace timer it left running stops. True when
-    /// the privacy screen is on for it.
     pub fn on_peer_connected(&self, peer_id: &str) -> bool {
-        {
-            let mut pending = self.inner.pending_lock_peer.lock().unwrap();
-            if pending.as_deref().is_some_and(|p| should_cancel_grace(p, peer_id)) {
-                *pending = None;
-                self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-                log!("privacy: the controller came back in time; no lock");
-            }
-        }
-        let active_for_peer =
-            self.inner.state.lock().unwrap().as_ref().is_some_and(|a| should_cancel_grace(&a.owner_peer_id, peer_id));
-        if active_for_peer {
-            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-            log!("privacy: the controller came back in time; the cover stays");
-        }
-        active_for_peer
+        self.checked(None).connected(peer_id)
     }
 
-    /// Locks the Mac after the controller left with "lock on disconnect" (no
-    /// privacy screen), unless it comes back within `grace`.
     pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
-        if self.is_active() {
-            return;
-        }
-        *self.inner.pending_lock_peer.lock().unwrap() = Some(peer_id.to_string());
-        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ctrl = self.clone();
-        log!("privacy: lock on disconnect in {} s unless the controller comes back", grace.as_secs());
-        let _ = thread::Builder::new().name("disconnect-lock".into()).spawn(move || {
-            if !ctrl.wait_grace(epoch, grace) {
-                return;
-            }
-            *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
-            log!("privacy: locking the screen (the controller left)");
-            lock_screen();
-        });
+        self.schedule(peer_id, grace, false);
     }
 
-    /// `peer_id` has no session left: with the privacy screen on for it, the
-    /// screen locks and the cover goes, at once (`grace` zero: closed on
-    /// purpose) or unless it comes back within `grace`.
     pub fn on_peer_disconnected(&self, peer_id: &str, grace: Duration) {
-        let matches = self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id == peer_id);
-        if !matches {
-            return;
-        }
-        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ctrl = self.clone();
-        log!("privacy: the controller left; lock and cover down in {} s unless it comes back", grace.as_secs());
-        let _ = thread::Builder::new().name("privacy-grace".into()).spawn(move || {
-            if ctrl.wait_grace(epoch, grace) {
-                let _ = ctrl.disable(true);
+        self.schedule(peer_id, grace, true);
+    }
+
+    fn schedule(&self, peer: &str, grace: Duration, cover: bool) {
+        let epoch = {
+            let mut state = self.op_lock.lock().unwrap();
+            if crate::host::peer_has_desktop(peer) { return; }
+            let Some(epoch) = state.reserve_grace(peer, cover) else { return; };
+            epoch
+        };
+        let (ctrl, peer) = (self.clone(), peer.to_owned());
+        let task = thread::Builder::new().name("privacy-grace".into()).spawn(move || {
+            thread::sleep(grace);
+            if cover {
+                if let Err(e) = ctrl.stop(Some(&peer), Some(StopGuard::Grace(epoch)), true) {
+                    log!("privacy: disconnect restore failed: {e:#}");
+                }
+            } else {
+                let mut state = ctrl.op_lock.lock().unwrap();
+                if !state.expired(&peer, epoch) || crate::host::peer_has_desktop(&peer) { return; }
+                state.invalidate();
+                drop(state);
+                lock_screen();
             }
         });
+        if let Err(e) = task { log!("privacy: could not schedule cleanup: {e}"); }
     }
 
-    /// Waits `grace` unless another grace timer (or a reconnect) takes over:
-    /// true when it ran out and this one still counts.
-    fn wait_grace(&self, epoch: u64, grace: Duration) -> bool {
-        let deadline = Instant::now() + grace;
-        while Instant::now() < deadline {
-            if self.inner.grace_gen.load(Ordering::SeqCst) != epoch {
-                return false;
+    /// Cancel before the local request returns. Only a live cover needs a stop worker.
+    pub(crate) fn prepare_host_disconnect(&self) -> Option<u64> {
+        let mut state = self.checked(None);
+        match &mut state.cover {
+            Cover::Active(a) => Some(a.epoch),
+            Cover::Starting { cancelled, .. } => {
+                *cancelled = true;
+                None
             }
-            thread::sleep(Duration::from_millis(200));
-        }
-        self.inner.grace_gen.load(Ordering::SeqCst) == epoch
-    }
-
-    /// The host ended the session (or turned the controller away).
-    pub fn on_host_disconnect(&self) {
-        if self.is_active() {
-            let _ = self.disable(true);
+            _ => None,
         }
     }
 
-    /// The node stops. On logout, restart or shutdown nothing is locked.
-    pub fn shutdown(&self, os_shutdown: bool) {
-        if self.is_active() {
-            let _ = self.disable(!os_shutdown);
+    pub(crate) fn on_host_disconnect_epoch(&self, epoch: u64) {
+        if let Err(e) = self.stop(None, Some(StopGuard::Active(epoch)), true) {
+            log!("privacy: disconnect restore failed: {e:#}");
         }
+    }
+
+    /// On logout, restart or shutdown nothing is locked.
+    pub fn shutdown(&self, os_shutdown: bool) -> Result<()> {
+        self.disable(!os_shutdown)
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    struct Fake {
+        exited: bool,
+        kill_ok: bool,
+    }
+
+    impl CoverChild for Fake {
+        fn poll(&mut self) -> std::io::Result<Option<bool>> { Ok(self.exited.then_some(true)) }
+        fn terminate(&mut self) -> std::io::Result<()> {
+            if !self.kill_ok { return Err(std::io::Error::other("not confirmed")); }
+            self.exited = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ready_precedes_eof_and_stdout_stays_open() -> Result<()> {
+        let (reader, mut writer) = std::io::pipe()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let drain = thread::spawn(move || drain_cover_stdout(reader, tx));
+        writer.write_all(b"ready: 1\n")?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2))??.as_deref(), Some("ready: 1"));
+        writer.write_all(b"exit\n")?;
+        drop(writer);
+        assert_eq!(drain.join().unwrap()?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_pipe_kill_and_late_reap_are_distinct() {
+        let mut child = Fake { exited: false, kill_ok: false };
+        let (gone, result) = reap(&mut child, Instant::now(), Ok(()));
+        assert!(!gone && result.is_err());
+        child.kill_ok = true;
+        let (gone, result) = reap(&mut child, Instant::now(), Err(anyhow!("broken pipe")));
+        assert!(gone && result.is_err());
+        let (gone, result) = reap(&mut child, Instant::now(), Ok(()));
+        assert!(gone && result.is_ok());
+    }
+
+    #[test]
+    fn cancelled_start_cannot_resume_output() {
+        let ctrl = PrivacyController::default();
+        ctrl.op_lock.lock().unwrap().cover = Cover::Starting { owner: "peer".into(), cancelled: false };
+        assert!(ctrl.shutdown(true).is_err());
+        assert!(ctrl.is_recovering());
+        let error = ctrl.op_lock.lock().unwrap().failed_start(anyhow!("cancelled"));
+        assert!(!error.is::<CoverNotStarted>());
+        assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn host_disconnect_preserves_idle_grace_but_cancels_start() {
+        let ctrl = PrivacyController::default();
+        let epoch = ctrl.op_lock.lock().unwrap().reserve_grace("peer", false).unwrap();
+        assert_eq!(ctrl.prepare_host_disconnect(), None);
+        let mut state = ctrl.op_lock.lock().unwrap();
+        assert!(state.expired("peer", epoch));
+        state.invalidate();
+        state.cover = Cover::Starting { owner: "peer".into(), cancelled: false };
+        drop(state);
+        assert_eq!(ctrl.prepare_host_disconnect(), None);
+        assert!(ctrl.is_recovering());
+        let error = ctrl.op_lock.lock().unwrap().failed_start(anyhow!("cancelled"));
+        assert!(!error.is::<CoverNotStarted>());
+    }
+
+    #[test]
+    fn stale_host_disconnect_preserves_new_idle_grace() {
+        let ctrl = PrivacyController::default();
+        let old_epoch = ctrl.op_lock.lock().unwrap().invalidate();
+        let grace = ctrl.op_lock.lock().unwrap().reserve_grace("new", false).unwrap();
+        ctrl.on_host_disconnect_epoch(old_epoch);
+        let state = ctrl.op_lock.lock().unwrap();
+        assert_eq!(state.pending_lock_peer.as_deref(), Some("new"));
+        assert!(state.expired("new", grace));
+    }
+
+    #[test]
+    fn only_the_current_ping_can_retire_an_exited_helper() {
+        // No cover windows, screen lock, notification or live session.
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        let (stop, _rx) = std::sync::mpsc::channel();
+        let mut state = Control {
+            cover: Cover::Active(Active { epoch: 5, owner_peer_id: "peer".into(), child, stop }),
+            generation: 5, ..Default::default()
+        };
+        assert!(state.connected("peer"));
+        assert!(state.take_lost(Some((4, true))).is_none());
+        assert!(state.take_lost(Some((5, false))).is_some());
+        assert!(matches!(state.cover, Cover::Stopping));
+        assert!(state.take_lost(None).is_none());
+    }
+
+    #[test]
+    fn foreign_cover_stop_and_schedule_preserve_the_original_grace() {
+        let ctrl = PrivacyController::default();
+        // Reserve without arming a real screen lock or starting a helper.
+        let epoch = ctrl.op_lock.lock().unwrap().reserve_grace("owner", false).unwrap();
+        assert!(!ctrl.prepare_primary("other", true).unwrap());
+        assert!(ctrl.cover("other", "Other").unwrap_err().is::<CoverNotStarted>());
+        assert!(ctrl.op_lock.lock().unwrap().expired("owner", epoch));
+        ctrl.stop(Some("other"), None, false).unwrap();
+        assert!(ctrl.op_lock.lock().unwrap().expired("owner", epoch));
+        let mut state = ctrl.op_lock.lock().unwrap();
+        assert_eq!(state.reserve_grace("other", false), None);
+        assert_eq!(state.reserve_grace("other", true), None);
+        assert!(state.expired("owner", epoch));
+        let next = state.reserve_grace("owner", false).unwrap();
+        assert!(!state.expired("owner", epoch));
+        assert!(state.expired("owner", next));
+    }
+
+    #[test]
+    fn only_the_owner_or_local_stop_cancels_idle_grace() {
+        let ctrl = PrivacyController::default();
+        for peer in [Some("owner"), None] {
+            let epoch = ctrl.op_lock.lock().unwrap().reserve_grace("owner", false).unwrap();
+            ctrl.stop(peer, None, false).unwrap();
+            let state = ctrl.op_lock.lock().unwrap();
+            assert!(!state.expired("owner", epoch));
+            assert!(state.pending_lock_peer.is_none());
+        }
+    }
+
+    #[test]
+    fn expired_timer_needs_the_same_owner_and_epoch() {
+        let mut state = Control { pending_lock_peer: Some("old".into()), ..Default::default() };
+        assert!(!state.expired("new", 0));
+        assert!(state.expired("old", 0));
+        assert!(!state.connected("new"));
+        assert!(state.expired("old", 0));
+        state.connected("old");
+        state.pending_lock_peer = Some("old".into());
+        assert!(!state.expired("old", 0));
+        assert!(state.expired("old", 1));
+        state.cover = Cover::Stopping;
+        assert!(!state.expired("old", 1));
     }
 }
 
@@ -652,6 +999,8 @@ pub fn run_cover(name: &str) -> Result<()> {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
 
+    // Only the ready handshake belongs on stdout.
+    crate::stats::LOG_STDERR.store(true, Ordering::Relaxed);
     let mtm = MainThreadMarker::new().ok_or_else(|| anyhow!("the cover must run on the main thread"))?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -704,6 +1053,7 @@ pub fn run_cover(name: &str) -> Result<()> {
                 // The windows stay up until the lock screen is.
                 let locked = lock_and_wait(Duration::from_secs(5));
                 log!("privacy cover: screen {}", if locked { "locked" } else { "NOT confirmed locked" });
+                if !locked { bail!("screen lock not confirmed"); }
                 return Ok(());
             }
             _ => {}

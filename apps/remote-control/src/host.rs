@@ -31,11 +31,16 @@ use crate::{
     pipeline::{self, PipeConfig, PipeShared},
     proto::{
         CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, Msg, Quality,
-        VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, VdisplaySpec, read_msg,
     },
-    vdisplay::{DisplayKind, DriverState, VirtualDisplayManager},
+    vdisplay::{DisplayKind, VirtualDisplayManager},
     video_tx::VideoTx,
+};
+
+#[cfg(windows)]
+use crate::{
+    proto::{VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED},
+    vdisplay::DriverState,
 };
 
 #[derive(Args)]
@@ -463,6 +468,7 @@ pub struct Hello {
     pub restore_vdisplays: Vec<VdisplaySpec>,
 }
 
+#[cfg(windows)]
 fn driver_status_msg(state: DriverState) -> Msg {
     match state {
         DriverState::NotInstalled => Msg::VirtualDisplayDriverStatus { status: VDRIVER_NOT_INSTALLED, error: String::new() },
@@ -725,6 +731,9 @@ async fn stream(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    let driver_ready = false;
+    #[cfg(windows)]
     let init_driver_state = match &vdisplay {
         Some(vd) => {
             let vd = vd.clone();
@@ -734,8 +743,9 @@ async fn stream(
         }
         None => DriverState::NotInstalled,
     };
+    #[cfg(windows)]
     let driver_ready = init_driver_state == DriverState::Installed;
-    let supports_vdisplay_memory = allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
+    let supports_vdisplay_memory = cfg!(windows) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
         && !rdp_active
         && !hello.restore_vdisplays.is_empty()
@@ -790,7 +800,10 @@ async fn stream(
         None
     };
 
-    let initial_mons = {
+    let initial_mons = if cfg!(target_os = "macos") && shared_services && !needs_private_target {
+        // A remembered screen is only a preference. Resolve it on the capture thread's live snapshot.
+        Vec::new()
+    } else {
         let sh = sh.clone();
         let private_id = privacy_target_id.clone();
         let vd = vdisplay.clone();
@@ -849,13 +862,15 @@ async fn stream(
             }
         }
         sh.monitors.protect(target_id, false);
-    } else if on_winlogon && let Some(primary) = initial_mons.iter().find(|m| m.primary) {
+    } else if cfg!(windows) && on_winlogon && let Some(primary) = initial_mons.iter().find(|m| m.primary) {
         // Windows only renders the Winlogon lock/login UI on the primary display.
         crate::monitors::set_wanted_id(&sh.monitors, Some(primary.id.clone()), false);
+    } else if cfg!(target_os = "macos") && !needs_private_target {
+        #[cfg(target_os = "macos")]
+        crate::monitors::set_preferred_id(&sh.monitors, last_id.to_owned());
     } else if !last_id.is_empty()
-        && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
+        && (cfg!(target_os = "macos") || initial_mons.iter().any(|m| m.id == last_id || m.name == last_id))
     {
-        // Rule 1: controller's previously viewed display on this host is still present.
         crate::monitors::set_wanted_id(&sh.monitors, Some(last_id.to_string()), false);
     } else if let Some(target) = first_restored {
         crate::monitors::set_wanted_id(&sh.monitors, Some(target), false);
@@ -863,20 +878,44 @@ async fn stream(
 
     // The capture loop sets the real rate and highest bitrate before the first frame.
     let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone(), sh.output.clone());
-    let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Msg)>();
+    let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Option<u64>, Msg)>();
+    // Both cursor watchers emit generation-tagged messages without a roster revision.
+    let (cursor_tx, mut cursors) = mpsc::unbounded_channel::<(u64, Msg)>();
+    let no_display_hints = Arc::new(std::sync::Mutex::new(NoDisplayHints::default()));
     let _ = send.set_priority(100);
     {
+        let no_display_hints = no_display_hints.clone();
         let (tx, sh) = (tx.clone(), sh.clone());
         tokio::spawn(async move {
             let mut private = needs_private_target;
+            #[cfg(target_os = "macos")]
+            let mut mac_announced = false;
             loop {
                 let mut m = tokio::select! {
-                    m = wrx.recv() => match m { Some(m) => m, None => break },
-                    Some((generation, m)) = samples.recv() => {
+                    m = wrx.recv() => match m {
+                        // Mac rosters must carry both an output generation and an accepted revision.
+                        #[cfg(target_os = "macos")]
+                        Some(Msg::Monitors { .. }) => continue,
+                        Some(m) => m,
+                        None => break,
+                    },
+                    Some((generation, _rev, m)) = samples.recv() => {
+                        if !sh.output.permits(generation) { continue; }
+                        #[cfg(target_os = "macos")]
+                        if let Some(rev) = _rev
+                            && crate::monitors::ready(&sh.monitors, sh.output.generation()) != Some(rev)
+                        { continue; }
+                        m
+                    }
+                    Some((generation, m)) = cursors.recv() => {
                         if !sh.output.permits(generation) { continue; }
                         m
                     }
                 };
+                #[cfg(target_os = "macos")]
+                if matches!(m, Msg::Monitors { .. } | Msg::Info { .. })
+                    && crate::monitors::ready(&sh.monitors, sh.output.generation()).is_none()
+                { continue; }
                 if let Msg::Monitors { list, .. } = &m
                     && (sh.output.generation() & 1 != 0 || !crate::monitors::roster_allowed(sh.monitors.requires_exact_output() && !sh.monitors.is_detached(), list))
                 { continue; }
@@ -885,10 +924,30 @@ async fn stream(
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
                 }
                 if !crate::monitors::publish_after_privacy(&m, &mut private) { continue; }
+                // The display may have recovered while the hint waited in the queue.
+                let no_display_hint = matches!(m, Msg::Hint { what: HINT_NO_DISPLAY });
+                if no_display_hint && no_display_hints.lock().unwrap().discard_if_recovered(&sh.no_display) {
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                if !mac_announced {
+                    // A control-stream refresh must not overtake the capture pair.
+                    if matches!(m, Msg::Monitors { .. }) { continue; }
+                    if no_display_hint {
+                        tx.notify_ctrl();
+                        if send.write_all(&crate::vdisplay::no_display_info().encode()).await.is_err() { break; }
+                        mac_announced = true;
+                        // The placeholder was sent, but the hint may have gone stale during that write.
+                        if no_display_hints.lock().unwrap().discard_if_recovered(&sh.no_display) { continue; }
+                    } else if matches!(m, Msg::Info { .. }) {
+                        mac_announced = true;
+                    }
+                }
                 tx.notify_ctrl();
                 if send.write_all(&m.encode()).await.is_err() {
                     break;
                 }
+                if no_display_hint { no_display_hints.lock().unwrap().finish(true); }
             }
         });
     }
@@ -896,7 +955,13 @@ async fn stream(
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let lock_keys = !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0;
     if lock_keys { let _ = wtx.send(Msg::LockKeysReady); }
+    #[cfg(windows)]
     let _ = wtx.send(driver_status_msg(init_driver_state));
+    #[cfg(target_os = "macos")]
+    if !hello.restore_vdisplays.is_empty() {
+        let _ = wtx.send(crate::vdisplay::unsupported_message());
+    }
+    #[cfg(windows)]
     if supports_vdisplay_memory && !want_vdisplay_restore {
         let initial_snap = if let Some(vd) = vdisplay.clone() {
             let (cid, req) = (peer_id.clone(), hello.restore_vdisplays.clone());
@@ -926,7 +991,10 @@ async fn stream(
         let _ = wtx.send(grant);
     }
     let pipe = {
+        #[cfg(windows)]
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
+        #[cfg(target_os = "macos")]
+        let (tx, sh, info) = (tx.clone(), sh.clone(), sampled.clone());
         let conn = conn.clone();
         std::thread::Builder::new().name("capture".into()).spawn(move || {
             if let Err(e) = pipeline::run(cfg, tx, sh, info) {
@@ -936,9 +1004,13 @@ async fn stream(
                     conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), reason);
                     return;
                 }
-                #[cfg(windows)]
                 if !e.is::<crate::monitors::DisplayUnavailable>() && let Some(failure) = e.downcast_ref::<pipeline::CaptureFailed>() {
                     conn.close(crate::proto::CLOSE_CAPTURE_FAILED.into(), failure.0.as_bytes());
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                if e.is::<crate::monitors::DisplayUnavailable>() {
+                    conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"selected display unavailable");
                     return;
                 }
                 close_detached(&conn);
@@ -962,6 +1034,7 @@ async fn stream(
                     if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                         return;
                     }
+                    #[cfg(windows)]
                     let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(out.snapshot)));
                     if let Some(message) = out.error {
                         let _ = wtx.send(Msg::VirtualDisplayError { message });
@@ -982,9 +1055,9 @@ async fn stream(
         None
     };
     {
-        let (out, sh) = (sampled.clone(), sh.clone());
+        let sh = sh.clone();
         let caps = if read_only { 0 } else { hello.caps };
-        std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(out, sh, caps))?;
+        std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(cursor_tx, sh, caps))?;
     }
     let want_windows = shared_services && !read_only && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
     let win_watch = if want_windows {
@@ -1043,7 +1116,7 @@ async fn stream(
         wtx.clone(),
     ));
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
-    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active));
+    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, no_display_hints));
     let result = control_loop(
         recv,
         &sh,
@@ -1111,7 +1184,7 @@ async fn stream(
 /// never leaks onto Tokio worker threads), pushes `Msg::Windows` on change,
 /// real Windows process icons (`Msg::AppIcon`) once per app_key, and live
 /// window thumbnails (`Msg::WindowThumb`) whenever a window's image changes.
-fn watch_windows(out: mpsc::UnboundedSender<(u64, Msg)>, aux_out: mpsc::UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>) {
+fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: mpsc::UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>) {
     use std::collections::{HashMap, HashSet};
 
     let mut last: Option<Vec<crate::proto::WindowDesc>> = None;
@@ -1165,7 +1238,7 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Msg)>, aux_out: mpsc::Unbounde
         }
         let list = crate::winlist::enumerate(&mons);
         let list_changed = last.as_ref() != Some(&list);
-        if list_changed && out.send((generation, Msg::Windows { list: list.clone() })).is_err() {
+        if list_changed && out.send((generation, None, Msg::Windows { list: list.clone() })).is_err() {
             return;
         }
 
@@ -1273,6 +1346,9 @@ async fn watch_path(
         let want = since.is_some() || away;
         if want != paused {
             paused = want;
+            #[cfg(target_os = "macos")]
+            sh.set_paused(&tx, want);
+            #[cfg(windows)]
             tx.paused.store(want, Ordering::Relaxed);
             audio_paused.store(want, Ordering::Relaxed);
             if !want {
@@ -1283,10 +1359,41 @@ async fn watch_path(
     }
 }
 
+// watch_hint is the only NO_DISPLAY producer. The writer retires those hints in FIFO
+// order, so only a drop at the tail can require a retry. Never hold the lock over I/O.
+#[derive(Default)]
+struct NoDisplayHints {
+    pending: usize,
+    retry: bool,
+}
+
+impl NoDisplayHints {
+    fn reserve(&mut self, changed: bool) -> bool {
+        if !changed && !self.retry { return false; }
+        self.retry = false;
+        self.pending += 1;
+        true
+    }
+
+    fn discard_if_recovered(&mut self, no_display: &AtomicBool) -> bool {
+        if no_display.load(Ordering::Acquire) { return false; }
+        self.finish(false);
+        true
+    }
+
+    fn finish(&mut self, written: bool) {
+        self.pending -= 1;
+        self.retry = !written && self.pending == 0;
+    }
+}
+
 /// Tells the viewer why no picture comes (`Msg::Hint`), and when it comes
 /// again. The session stays: the capture loop keeps trying and the picture
 /// comes back by itself.
-async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>, rdp_active: bool) {
+async fn watch_hint(
+    conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>, rdp_active: bool,
+    no_display_hints: Arc<std::sync::Mutex<NoDisplayHints>>,
+) {
     let mut last = if rdp_active { HINT_RDP } else { HINT_NONE };
     if rdp_active { let _ = wtx.send(Msg::Hint { what: last }); }
     let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -1302,14 +1409,21 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
                 crate::desktop::secure_screen_hint()
             }
         }).await else { continue; };
-        if hint != last {
+        let changed = hint != last;
+        if hint == HINT_NO_DISPLAY {
+            if !sh.no_display.load(Ordering::Acquire) || !no_display_hints.lock().unwrap().reserve(changed) {
+                continue;
+            }
+        } else if !changed {
+            continue;
+        }
+        // A retry is not another local transition (in particular, not another RDP exit).
+        if changed {
             log!("hint to the viewer: {hint} (was {last})");
             apply_hint_change(&sh, last, hint);
-            last = hint;
-            if wtx.send(Msg::Hint { what: hint }).is_err() {
-                return;
-            }
         }
+        if wtx.send(Msg::Hint { what: hint }).is_err() { return; }
+        last = hint;
     }
 }
 
@@ -1363,6 +1477,43 @@ enum InjectCmd {
     Cursor { display: DisplayRect, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
+fn select_monitor(sh: &PipeShared, index: u8) -> Result<bool> {
+    #[cfg(windows)]
+    { crate::monitors::select(&sh.monitors, index) }
+    #[cfg(target_os = "macos")]
+    {
+        let changed = crate::monitors::select(&sh.monitors, index, &sh.output)?;
+        if changed { sh.notify_wake(); }
+        Ok(changed)
+    }
+}
+
+// Input can wait in a queue past a monitor change, even between two screens
+// with identical rectangles. Stamp it when received and recheck on dispatch.
+#[cfg(target_os = "macos")]
+type MacInput = (u64, Option<u64>, InjectCmd);
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct MacSender {
+    tx: std::sync::mpsc::Sender<MacInput>,
+    generation: u64,
+    source: Option<u64>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacSender {
+    fn send(&self, cmd: InjectCmd) -> Result<(), std::sync::mpsc::SendError<MacInput>> {
+        self.tx.send((self.generation, self.source, cmd))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_input_ready(sh: &PipeShared, generation: u64, source: Option<u64>) -> bool {
+    source.is_some() && !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation)
+        && crate::monitors::ready(&sh.monitors, generation) == source
+}
+
 // Default-deny new control messages for a view-only session. Host maintenance
 // additionally requires this host's "My devices" grant, never a client claim.
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
@@ -1383,7 +1534,7 @@ async fn control_loop(
     recv: &mut RecvStream,
     sh: &Arc<PipeShared>,
     wtx: &mpsc::UnboundedSender<Msg>,
-    sampled: &mpsc::UnboundedSender<(u64, Msg)>,
+    sampled: &mpsc::UnboundedSender<(u64, Option<u64>, Msg)>,
     clip: Option<&ClipSync>,
     audio_host: Option<&AudioHost>,
     shared_services: bool,
@@ -1403,6 +1554,9 @@ async fn control_loop(
 ) -> Result<()> {
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
+    #[cfg(target_os = "macos")]
+    let (inj_tx, inj_rx) = std::sync::mpsc::channel::<MacInput>();
+    #[cfg(windows)]
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
     let wtx_gamepad = wtx.clone();
     let touch_output = sh.clone();
@@ -1443,6 +1597,16 @@ async fn control_loop(
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 }
             } else if let Ok(cmd) = inj_rx.recv() { cmd } else { break };
+            #[cfg(target_os = "macos")]
+            let (generation, source, cmd) = cmd;
+            #[cfg(target_os = "macos")]
+            if !matches!(cmd, InjectCmd::ReleaseAll { .. } | InjectCmd::CancelTouch | InjectCmd::GamepadResetNotice)
+                && !mac_input_ready(&touch_output, generation, source)
+            {
+                inj.release_all();
+                if let Some(gp) = &mut gamepad_host { gp.release_all(); }
+                continue;
+            }
             match cmd {
                 InjectCmd::CancelTouch => inj.cancel_touch(),
                 InjectCmd::Touch { display, frame } => {
@@ -1542,6 +1706,9 @@ async fn control_loop(
                 Msg::GamepadDriverInstall => Msg::GamepadDriverStatus {
                     status: crate::proto::GDRIVER_FAILED, error: error.into(),
                 },
+                #[cfg(target_os = "macos")]
+                Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayError { message: error.into() },
+                #[cfg(windows)]
                 Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayDriverStatus {
                     status: VDRIVER_FAILED, error: error.into(),
                 },
@@ -1563,6 +1730,8 @@ async fn control_loop(
             let _ = task.await;
         }
         let generation = sh.output.generation();
+        #[cfg(target_os = "macos")]
+        let inj_tx = MacSender { tx: inj_tx.clone(), generation, source: crate::monitors::ready(&sh.monitors, generation) };
         let display = *sh.display.lock().unwrap();
         match msg {
             Msg::InputTick { ms } => {
@@ -1689,15 +1858,23 @@ async fn control_loop(
                         if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                             sh.target_window_changed.store(true, Ordering::Release);
                         }
-                        match crate::monitors::select(&sh.monitors, mon_idx) {
+                        match select_monitor(sh, mon_idx) {
                             Ok(true) => {
                                 log!(
                                     "viewer focused window 0x{hwnd:x} on display {} (switching monitor)",
                                     mon_idx as u32 + 1
                                 );
+                                // Re-enumerate instead of forwarding the pre-switch list.
+                                sh.wake_win_watch();
+                                continue;
                             }
                             Ok(false) => {
+                                #[cfg(windows)]
                                 let _ = wtx.send(crate::monitors::message(&sh.monitors));
+                                #[cfg(target_os = "macos")]
+                                if let Some((rev, msg)) = crate::monitors::ready_message(&sh.monitors, generation) {
+                                    let _ = sampled.send((generation, Some(rev), msg));
+                                }
                                 log!(
                                     "viewer focused window 0x{hwnd:x} on display {}",
                                     mon_idx as u32 + 1
@@ -1710,7 +1887,7 @@ async fn control_loop(
                                 );
                             }
                         }
-                        let _ = sampled.send((generation, Msg::Windows { list }));
+                        let _ = sampled.send((generation, None, Msg::Windows { list }));
                     }
                 }
             }
@@ -1718,12 +1895,24 @@ async fn control_loop(
                 let Some(m) = crate::monitors::snapshot(&sh.monitors).into_iter().find(|m| m.id == monitor_id)
                     else { continue; };
                 if !shared_services && sh.monitors.active_id().as_deref() != Some(monitor_id.as_str()) { continue; }
-                let (conn, p, peer, sh, vd) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone(), vdisplay.cloned());
-                let (result, roster) = tokio::task::spawn_blocking(move || {
-                    let result = during_private_display_change(&conn, &sh, &p, vd.as_ref(), || p.set_display_dpi(&m, dpi_percent, &peer, session_id));
-                    (result, crate::monitors::refresh_after_change(&sh.monitors))
+                let (conn, p, peer, state, vd) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone(), vdisplay.cloned());
+                let result = tokio::task::spawn_blocking(move || {
+                    let result = during_private_display_change(&conn, &state, &p, vd.as_ref(), || p.set_display_dpi(&m, dpi_percent, &peer, session_id));
+                    #[cfg(windows)]
+                    let result = (result, crate::monitors::refresh_after_change(&state.monitors));
+                    result
                 }).await?;
+                #[cfg(windows)]
+                let (result, roster) = result;
                 if let Err(e) = result { let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") }); }
+                #[cfg(target_os = "macos")]
+                {
+                    let generation = sh.output.generation();
+                    if let Some((rev, msg)) = crate::monitors::ready_message(&sh.monitors, generation) {
+                        let _ = sampled.send((generation, Some(rev), msg));
+                    }
+                }
+                #[cfg(windows)]
                 let _ = wtx.send(roster);
             }
             Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto } if shared_services => {
@@ -1809,6 +1998,11 @@ async fn control_loop(
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            Msg::VirtualDisplayDriverInstall if shared_services => {
+                let _ = wtx.send(crate::vdisplay::unsupported_message());
+            }
+            #[cfg(windows)]
             Msg::VirtualDisplayDriverInstall if shared_services => {
                 let Some(vd) = vdisplay.cloned() else {
                     let _ = wtx.send(Msg::VirtualDisplayDriverStatus {
@@ -1857,11 +2051,18 @@ async fn control_loop(
             }
             Msg::SetPrivacyScreen { on } if shared_services => {
                 #[cfg(target_os = "macos")]
+                if on && !sh.monitors.pin_for_privacy(generation) {
+                    let error = crate::i18n::tr("显示来源尚未确认，请等画面出现后再开启隐私屏。",
+                        "Display not confirmed. Wait for the first frame before enabling privacy mode.");
+                    let _ = wtx.send(Msg::PrivacyScreenState { on: privacy.is_active(), error: error.into(), allowed: allow_privacy });
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
                 let previous = if on && sh.output.permits(generation) && !privacy.is_active() {
                     sh.uncovered_output().map(|screen| (crate::privacy::cover_gen(), screen))
                 } else { None };
                 let acquired = sh.output.block();
-                if cfg!(windows) && !acquired { break Err(crate::monitors::DisplayUnavailable.into()); }
+                if !acquired { break Err(crate::monitors::DisplayUnavailable.into()); }
                 sh.notify_wake();
                 sh.wake_win_watch();
                 let p = privacy.clone();
@@ -1893,7 +2094,7 @@ async fn control_loop(
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: notice.into(), allowed: allow_privacy });
                         }
                         Ok(Ok(Some(target_id))) => {
-                            // An empty id (a Mac): every display is covered; keep the one looked at.
+                            // The Mac returns an empty id: its source was pinned before starting.
                             if !target_id.is_empty() {
                                 sh.target_window.store(0, Ordering::Release);
                                 sh.monitors.protect(target_id, true);
@@ -1912,7 +2113,7 @@ async fn control_loop(
                             });
                             #[cfg(target_os = "macos")]
                             if let Some((epoch, screen)) = previous && sh.uncovered_output() == Some(screen) {
-                                privacy.resume_failed_cover(&e, epoch, &sh.output);
+                                privacy.resume_failed_cover(&e, epoch, &sh.output, generation | 1);
                             }
                         }
                         Err(e) => {
@@ -2001,7 +2202,7 @@ async fn control_loop(
                     if inj_tx.send(InjectCmd::ListWindows { monitors, reply: reply_tx }).is_ok()
                         && let Ok(list) = reply_rx.await
                     {
-                        let _ = sampled.send((generation, Msg::Windows { list }));
+                        let _ = sampled.send((generation, None, Msg::Windows { list }));
                     }
                 }
             }
@@ -2015,7 +2216,7 @@ async fn control_loop(
                         && let Ok(list) = reply_rx.await
                     {
                         log!("moved window 0x{hwnd:x} onto display {}", monitor as u32 + 1);
-                        let _ = sampled.send((generation, Msg::Windows { list }));
+                        let _ = sampled.send((generation, None, Msg::Windows { list }));
                     }
                 }
             }
@@ -2029,7 +2230,10 @@ async fn control_loop(
                 }
             }
             Msg::SelectMonitor { index } => {
+                #[cfg(windows)]
                 let _ = inj_tx.send(InjectCmd::CancelTouch);
+                #[cfg(target_os = "macos")]
+                let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);
                 }
@@ -2038,7 +2242,7 @@ async fn control_loop(
                     let (sel, policy, peer) = (sh.clone(), privacy.clone(), peer_id.to_owned());
                     tokio::task::spawn_blocking(move || sel.monitors.switch_private_primary(index,
                         |old, m, bound| policy.move_primary(&peer, session_id, old, m, bound, false))).await?
-                } else { crate::monitors::select(&sh.monitors, index) };
+                } else { select_monitor(sh, index) };
                 if private_main {
                     if matches!(changed, Ok(true)) {
                         sh.notify_wake();
@@ -2051,12 +2255,21 @@ async fn control_loop(
                 }
                 match changed {
                     // The capture loop reopens and sends the new list itself.
-                    Ok(true) => log!("viewer picked display {}", index as u32 + 1),
+                    Ok(true) => {
+                        #[cfg(target_os = "macos")]
+                        sh.wake_win_watch();
+                        log!("viewer picked display {}", index as u32 + 1);
+                    }
                     r => {
                         if let Err(e) = r {
                             log!("{e:#}");
                         }
+                        #[cfg(windows)]
                         let _ = wtx.send(crate::monitors::message(&sh.monitors));
+                        #[cfg(target_os = "macos")]
+                        if let Some((rev, msg)) = crate::monitors::ready_message(&sh.monitors, generation) {
+                            let _ = sampled.send((generation, Some(rev), msg));
+                        }
                     }
                 }
             }
@@ -2094,7 +2307,7 @@ async fn control_loop(
                 if inj_tx.send(InjectCmd::Cursor { display: cur_display, reply: reply_tx }).is_ok()
                     && let Ok((cx, cy)) = reply_rx.await
                 {
-                    let _ = sampled.send((generation, Msg::ProbeReply { x: cx, y: cy }));
+                    let _ = sampled.send((generation, None, Msg::ProbeReply { x: cx, y: cy }));
                 }
             }
             Msg::ClipOffer { seq, .. } => {
@@ -2119,7 +2332,45 @@ async fn control_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{Msg, SessionConn, host_message_allowed, replace_session};
+    use super::{Msg, NoDisplayHints, SessionConn, host_message_allowed, replace_session};
+
+    #[test]
+    fn no_display_retries_once_after_either_recovery_check() {
+        use super::{AtomicBool, Ordering};
+        for during_placeholder in [false, true] {
+            let no_display = AtomicBool::new(during_placeholder);
+            let mut hints = NoDisplayHints::default();
+            assert!(hints.reserve(true));
+            assert!(!hints.reserve(false));
+            if during_placeholder {
+                assert!(!hints.discard_if_recovered(&no_display));
+                no_display.store(false, Ordering::Release);
+            }
+            assert!(hints.discard_if_recovered(&no_display));
+            no_display.store(true, Ordering::Release);
+            assert!(hints.reserve(false));
+            assert!(!hints.reserve(false));
+            assert!(!hints.discard_if_recovered(&no_display));
+            hints.finish(true);
+            assert!(!hints.reserve(false));
+        }
+    }
+
+    #[test]
+    fn no_display_retry_depends_only_on_the_latest_queued_hint() {
+        for older_written in [false, true] {
+            for newer_written in [false, true] {
+                let mut hints = NoDisplayHints::default();
+                assert!(hints.reserve(true));
+                assert!(hints.reserve(true)); // NO_DISPLAY -> NONE or RDP -> NO_DISPLAY
+                hints.finish(older_written);
+                assert!(!hints.reserve(false));
+                hints.finish(newer_written);
+                assert_eq!(hints.reserve(false), !newer_written);
+                assert!(!hints.reserve(false));
+            }
+        }
+    }
 
     #[test]
     fn view_only_blocks_input_and_maintenance_requires_host_grant() {

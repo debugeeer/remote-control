@@ -23,7 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{
     encode::{EncOptions, Encoder},
     log,
-    macsck::{Capture, Config, Target},
+    macsck::{Capture, Cause, Config, Target},
     macsys::{self, Rect},
     mf::Codec,
     proto::{FrameHeader, Msg, Quality, Streaming},
@@ -76,7 +76,7 @@ pub struct PipeShared {
     /// On-demand window-watcher mode (`proto::WIN_WATCH_*`), woken immediately on change/stop.
     pub win_watch_mode: AtomicU8,
     pub win_watch_wake: (Mutex<u64>, std::sync::Condvar),
-    pub pause_wake: (Mutex<u64>, std::sync::Condvar),
+    pub(crate) pause_wake: (Mutex<Recovery>, std::sync::Condvar),
 }
 
 impl Default for PipeShared {
@@ -98,7 +98,7 @@ impl Default for PipeShared {
             last_inject_ms: AtomicU64::new(0),
             win_watch_mode: AtomicU8::new(crate::proto::WIN_WATCH_FULL),
             win_watch_wake: (Mutex::new(0), std::sync::Condvar::new()),
-            pause_wake: (Mutex::new(0), std::sync::Condvar::new()),
+            pause_wake: Default::default(),
         }
     }
 }
@@ -135,12 +135,36 @@ impl PipeShared {
         cv.notify_all();
     }
 
-    /// Wakes the capture loop out of a paused picture (see `stream`).
+    fn recovery(&self) -> std::sync::MutexGuard<'_, Recovery> {
+        self.pause_wake.0.lock().unwrap()
+    }
+
+    // Freeze at the actual pause edge, even during SCK calls or retry sleeps.
+    pub(crate) fn set_paused(&self, tx: &VideoTx, paused: bool) {
+        let mut recovery = self.recovery();
+        let now = Instant::now();
+        if paused { recovery.pause(now); } else { recovery.resume(now); }
+        tx.paused.store(paused, Ordering::Release);
+    }
+
+    pub(crate) fn limit(&self, wait: Duration) -> Duration {
+        self.recovery().limit(wait)
+    }
+
     pub fn notify_wake(&self) {
-        let (lock, cv) = &self.pause_wake;
-        let mut seq = lock.lock().unwrap();
-        *seq = seq.wrapping_add(1);
-        cv.notify_all();
+        let _guard = self.recovery();
+        self.pause_wake.1.notify_all();
+    }
+
+    fn wait_paused(&self, tx: &VideoTx, generation: u64, cap: Option<&Capture>) -> Result<bool> {
+        if !tx.is_paused() { return Ok(false); }
+        if let Some(cap) = cap { cap.check_running()?; }
+        crate::macsck::ensure_permission()?;
+        let _ = self.pause_wake.1.wait_timeout_while(self.recovery(), Duration::from_millis(180), |_| {
+            tx.is_paused() && !self.stop.load(Ordering::Relaxed) && self.output.permits(generation)
+                && !cap.is_some_and(Capture::stopped)
+        });
+        Ok(true)
     }
 
     pub fn ms_since_pointer_inject(&self) -> u64 {
@@ -476,30 +500,163 @@ impl std::fmt::Display for ExactCaptureUnavailable {
     }
 }
 
-/// Runs until `sh.stop` is set. Starts again after a display change or error.
-pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>) -> Result<()> {
+#[derive(Debug)]
+pub(crate) struct CaptureFailed(pub &'static str);
+impl std::fmt::Display for CaptureFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for CaptureFailed {}
+
+/// One budget for all attempts to obtain the next usable output. A static
+/// picture has no deadline once its first encoded frame entered the queue.
+#[derive(Default)]
+pub(crate) struct Recovery {
+    generation: u64,
+    deadline: Option<Instant>,
+    paused_at: Option<Instant>,
+    streamed: bool,
+}
+
+impl Recovery {
+    fn pause(&mut self, now: Instant) {
+        self.paused_at.get_or_insert(now);
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if let Some(start) = self.paused_at.take() && let Some(d) = &mut self.deadline {
+            *d += now.saturating_duration_since(start);
+        }
+    }
+
+    fn begin(&mut self, generation: u64, now: Instant) -> Instant {
+        if self.generation != generation {
+            *self = Self { generation, paused_at: self.paused_at, ..Default::default() };
+        }
+        *self.deadline.get_or_insert(self.paused_at.unwrap_or(now) + Duration::from_secs(8))
+    }
+
+    fn reconfigured(&mut self, invalidated: bool, now: Instant) {
+        if invalidated { self.begin(self.generation, now); }
+    }
+
+    fn check(&self, now: Instant) -> Result<()> {
+        if self.deadline.is_some_and(|d| self.paused_at.unwrap_or(now) >= d) {
+            return Err(anyhow!("no accepted frame before capture deadline"));
+        }
+        Ok(())
+    }
+
+    fn limit(&self, wait: Duration) -> Duration {
+        if self.paused_at.is_some() { return wait; }
+        self.deadline.map_or(wait, |d| d.saturating_duration_since(Instant::now()).min(wait))
+    }
+
+    fn submitted(&mut self, outcome: SubmitOutcome) -> Option<u32> {
+        let SubmitOutcome::Accepted(frame) = outcome else { return None; };
+        self.streamed = true;
+        self.deadline = None;
+        Some(frame)
+    }
+
+    fn failure(&self, e: anyhow::Error) -> anyhow::Error {
+        if e.is::<crate::monitors::DisplayUnavailable>() || e.is::<CaptureFailed>() { return e; }
+        let reason = match (self.streamed, crate::macsck::cause(&e)) {
+            (false, Cause::Permission) => "Screen recording permission denied",
+            (true, Cause::Permission) => "Screen recording permission revoked",
+            (false, Cause::Stopped) => "Screen capture stopped before the first frame",
+            (true, Cause::Stopped) => "Screen capture stopped by user or system",
+            (false, _) => "Video capture could not start",
+            (true, _) => "Video capture interrupted",
+        };
+        e.context(CaptureFailed(reason))
+    }
+}
+
+#[test]
+fn rejected_frames_and_retries_share_a_deadline_until_accepted() {
+    let mut r = Recovery::default();
+    let start = Instant::now();
+    let deadline = r.begin(0, start);
+    assert_eq!(r.submitted(SubmitOutcome::Rejected), None);
+    assert_eq!(r.begin(0, start + Duration::from_secs(3)), deadline);
+    assert!(r.check(deadline).is_err());
+    assert_eq!(r.failure(anyhow!("error")).to_string(), "Video capture could not start");
+    assert_eq!(r.submitted(SubmitOutcome::Accepted(7)), Some(7));
+    assert!(r.check(deadline + Duration::from_secs(90)).is_ok());
+    r.begin(0, deadline);
+    assert_eq!(r.failure(anyhow!("error")).to_string(), "Video capture interrupted");
+    r.begin(2, deadline);
+    assert!(!r.streamed);
+}
+
+#[test]
+fn pause_preserves_the_remaining_time_across_retries_and_resizes() {
+    let mut r = Recovery::default();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    r.begin(2, t);
+    r.pause(at(3));
+    r.pause(at(5));
+    assert!(r.check(at(20)).is_ok());
+    r.resume(at(20));
+    r.resume(at(21));
+    assert_eq!(r.begin(2, at(22)), at(25));
+    assert!(r.check(at(25)).is_err());
+    r.submitted(SubmitOutcome::Accepted(1));
+    r.reconfigured(false, at(26));
+    assert!(r.deadline.is_none());
+    r.reconfigured(true, at(27));
+    r.reconfigured(true, at(30));
+    r.submitted(SubmitOutcome::Rejected);
+    assert_eq!(r.deadline, Some(at(35)));
+    r.submitted(SubmitOutcome::Accepted(2));
+    assert!(r.deadline.is_none());
+}
+
+type Notifications = UnboundedSender<(u64, Option<u64>, Msg)>;
+
+/// Runs until stopped or this authorized source cannot be confirmed.
+pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notifications) -> Result<()> {
     let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
-    let mut last_err = String::new();
     let mut quirks = Quirks::default();
     let mut auto = AutoSize::default();
     while !sh.stop.load(Ordering::Relaxed) {
         let generation = sh.output.generation();
-        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, generation) {
-            _ if !sh.output.permits(generation) => {}
-            Ok(()) => last_err.clear(),
-            Err(e) => {
-                let s = format!("{e:#}");
-                let no_disp = s.contains(crate::monitors::NO_DISPLAY) || crate::monitors::probe(&sh.monitors).is_empty();
-                sh.no_display.store(no_disp, Ordering::Relaxed);
-                if s != last_err {
-                    log!("capture: {s} (retrying)");
-                    last_err = s;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
+        if !sh.output.permits(generation) {
+            let (lock, cv) = &sh.pause_wake;
+            let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_millis(180), |_| {
+                sh.output.generation() == generation && !sh.output.permits(generation)
+                    && !sh.stop.load(Ordering::Relaxed)
+            });
+            continue;
         }
+        if sh.wait_paused(&tx, generation, None).map_err(|e| sh.recovery().failure(e))? { continue; }
+        sh.recovery().begin(generation, Instant::now());
+        let result = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, generation);
+        crate::monitors::invalidate(&sh.monitors);
+        if sh.stop.load(Ordering::Relaxed) { break; }
+        let Err(e) = result else { continue };
+        let cause = crate::macsck::cause(&e);
+        if matches!(cause, Cause::Permission | Cause::Stopped) {
+            return Err(sh.recovery().failure(e));
+        }
+        if !sh.output.permits(generation) { continue; }
+        let empty = e.is::<crate::monitors::NoDisplay>();
+        sh.no_display.store(empty, Ordering::Release);
+        let pending = e.is::<crate::monitors::DisplayPending>() || cause == Cause::Topology;
+        crate::macsck::ensure_permission().map_err(|e| sh.recovery().failure(e))?;
+        let mut recovery = sh.recovery();
+        if (!pending && !empty) || sh.target_window.load(Ordering::Acquire) != 0 {
+            return Err(recovery.failure(e));
+        }
+        recovery.begin(generation, Instant::now());
+        if recovery.check(Instant::now()).is_err() { return Err(recovery.failure(e)); }
+        let wait = recovery.limit(Duration::from_millis(180));
+        let _ = sh.pause_wake.1.wait_timeout_while(recovery, wait, |_| {
+            !tx.is_paused() && sh.output.permits(generation) && !sh.stop.load(Ordering::Relaxed)
+        });
     }
     Ok(())
 }
@@ -544,22 +701,22 @@ fn run_once(
     cfg: PipeConfig,
     tx: &VideoTx,
     sh: &PipeShared,
-    info: &UnboundedSender<Msg>,
+    info: &Notifications,
     quirks: &mut Quirks,
     auto: &mut AutoSize,
     generation: u64,
 ) -> Result<()> {
-    if !sh.output.permits(generation) {
-        let (lock, cv) = &sh.pause_wake;
-        let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(1), |_| {
-            sh.output.generation() == generation && !sh.stop.load(Ordering::Relaxed)
-        });
-        return Ok(());
-    }
-    let (display, rect, msg) = crate::monitors::open(&sh.monitors)?;
-    sh.no_display.store(false, Ordering::Relaxed);
-    *sh.display.lock().unwrap() = rect;
-    let _ = info.send(msg);
+    crate::macsck::ensure_permission()?;
+    sh.recovery().check(Instant::now())?;
+    let mut source = crate::monitors::open(&sh.monitors, |_screen| {
+        if sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) {
+            return Err(anyhow!("stopped"));
+        }
+        crate::macsck::ensure_permission()?;
+        sh.recovery().check(Instant::now())
+    })?;
+    let display = source.display;
+    let mut rect = source.rect;
     sh.target_window_changed.store(false, Ordering::Release);
     let scale = display_scale(display);
     let mut target = Target::Display(display);
@@ -568,21 +725,21 @@ fn run_once(
     if window != 0 {
         match crate::winlist::window_rect_matching_size(window, 0, 0) {
             Some(r) if crate::winlist::is_window_capturable(window) => {
-                *sh.display.lock().unwrap() = r;
+                rect = r;
                 target = Target::Window(window as u32);
                 cw = ((r.width() as f64 * scale).round() as u32).max(2);
                 ch = ((r.height() as f64 * scale).round() as u32).max(2);
                 log!("streaming single window {window} ({cw}x{ch})");
             }
-            _ => {
-                log!("target window {window} is no longer capturable; streaming the display");
-                sh.target_window.store(0, Ordering::Release);
-            }
+            _ => return Err(crate::monitors::DisplayUnavailable.into()),
         }
     }
     let mut cap: Option<Capture> = None;
     while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target, (cw, ch), generation)? {
+        if sh.wait_paused(tx, generation, cap.as_ref())? { continue; }
+        sh.recovery().check(Instant::now())?;
+        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target,
+            (cw, ch), generation, &mut source, &mut rect)? {
             break;
         }
     }
@@ -617,13 +774,15 @@ fn stream(
     cfg: PipeConfig,
     tx: &VideoTx,
     sh: &PipeShared,
-    info: &UnboundedSender<Msg>,
+    info: &Notifications,
     quirks: &mut Quirks,
     auto: &mut AutoSize,
     cap_slot: &mut Option<Capture>,
     target: &Target,
     (cw, ch): (u32, u32),
     generation: u64,
+    source: &mut crate::monitors::Source,
+    rect: &mut Rect,
 ) -> Result<Next> {
     let mut quality = {
         let g = sh.quality.lock().unwrap();
@@ -634,7 +793,7 @@ fn stream(
         std::mem::swap(&mut quality.fit_w, &mut quality.fit_h);
     }
     let full = picture_size(cw, ch, &quality, cfg.max_width);
-    let refresh = crate::monitors::refresh_hz(&sh.monitors);
+    let refresh = source.refresh_hz();
     let full_fps = stream_fps(&quality, &cfg, refresh);
     let max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
     let ((w, h), fps) = auto.pick(quality, full, full_fps);
@@ -647,13 +806,16 @@ fn stream(
     let mut checked_444 = !enc.yuv444;
     let setup_t0 = Instant::now();
     match cap_slot {
-        Some(c) => c.reconfigure(want)?,
+        Some(c) => {
+            let invalidated = c.reconfigure(want, sh)?;
+            sh.recovery().reconfigured(invalidated, Instant::now());
+        }
         None => {
             let t = match target {
                 Target::Display(d) => Target::Display(*d),
                 Target::Window(id) => Target::Window(*id),
             };
-            *cap_slot = Some(Capture::start(t, want)?);
+            *cap_slot = Some(Capture::start_until(t, want, sh)?);
         }
     }
     let cap = cap_slot.as_mut().expect("capture started above");
@@ -679,7 +841,7 @@ fn stream(
             host_mac: true,
         },
     };
-    let _ = info.send(info_msg(&enc));
+    let mut sent_info = false;
     sh.want_key.store(true, Ordering::Relaxed);
 
     let mut cur_pace_fps = effective_pace_fps(fps, sh.throttle_fps.load(Ordering::Relaxed));
@@ -695,14 +857,20 @@ fn stream(
     let mut last_new_frame = Instant::now();
     let mut last_change = Instant::now();
     let mut frames = 0u64;
-    let stream_start = Instant::now();
-    let mut woke = false;
     let mut checked = Instant::now();
     let cover_gen = crate::privacy::cover_gen();
     while !sh.stop.load(Ordering::Relaxed) {
+        cap.check_running()?;
         if !sh.output.permits(generation) {
             return Ok(Next::Capture);
         }
+        if sh.wait_paused(tx, generation, Some(cap))? {
+            pending = None;
+            refine_until = None;
+            due = None;
+            continue;
+        }
+        sh.recovery().check(Instant::now())?;
         if crate::monitors::switch_pending(&sh.monitors) {
             return Ok(Next::Capture);
         }
@@ -729,7 +897,8 @@ fn stream(
         }
         if checked.elapsed() >= Duration::from_millis(200) {
             checked = Instant::now();
-            if crate::monitors::should_reopen(&sh.monitors) {
+            crate::macsck::ensure_permission()?;
+            if source.should_reopen(false)? {
                 return Ok(Next::Capture);
             }
             if crate::privacy::cover_gen() != cover_gen {
@@ -739,32 +908,17 @@ fn stream(
             if let Target::Window(id) = target {
                 let id = *id as u64;
                 if !crate::winlist::is_window_capturable(id) {
-                    log!("single window {id} closed or minimized; returning to full display");
-                    sh.target_window.store(0, Ordering::Release);
-                    return Ok(Next::Capture);
+                    return Err(crate::monitors::DisplayUnavailable.into());
                 }
                 match crate::winlist::window_rect_matching_size(id, w, h) {
                     // A resized window needs a picture of the new shape.
-                    Some(r) if (r.width(), r.height()) != {
-                        let d = *sh.display.lock().unwrap();
-                        (d.width(), d.height())
-                    } =>
-                    {
+                    Some(r) if (r.width(), r.height()) != (rect.width(), rect.height()) => {
                         return Ok(Next::Capture);
                     }
-                    Some(r) => *sh.display.lock().unwrap() = r,
-                    None => {}
+                    Some(r) => *rect = r,
+                    None => return Err(crate::monitors::DisplayUnavailable.into()),
                 }
             }
-        }
-        if tx.is_paused() {
-            pending = None;
-            refine_until = None;
-            due = None;
-            let (lock, cv) = &sh.pause_wake;
-            let g = lock.lock().unwrap();
-            let _ = cv.wait_timeout_while(g, Duration::from_secs(1), |_| tx.is_paused() && !sh.stop.load(Ordering::Relaxed));
-            continue;
         }
         if throttle > 0 {
             refine_until = None;
@@ -779,21 +933,11 @@ fn stream(
         let slot = if pending.is_some() { next_slot() } else { next_slot().max(refine_slot()) };
         let wait = capture_wait(pending.is_some(), refine_until.is_some(), since_new, slot);
         let wait = if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait };
-        if cap.grab(wait)? {
+        if cap.grab(sh.limit(wait))? {
             pending = Some(cap.last.as_ref().map_or_else(macsys::host_time_ns, |f| f.at_ns));
             have_image = true;
             last_new_frame = Instant::now();
             refining = false;
-        } else if frames == 0 && !have_image {
-            let elapsed = stream_start.elapsed();
-            if !woke && elapsed >= Duration::from_millis(500) {
-                woke = true;
-                log!("no picture after 0.5 s; waking the display");
-                crate::power::wake_screen();
-            } else if elapsed >= Duration::from_secs(4) {
-                log!("no picture after 4 s; starting the capture again");
-                return Ok(Next::Capture);
-            }
         }
         if sh.want_key.load(Ordering::Relaxed) && tx.key_frame_queued() {
             sh.want_key.store(false, Ordering::Relaxed);
@@ -847,7 +991,7 @@ fn stream(
         pending = None;
         let t_enc = Instant::now();
         let enc_start_ns = macsys::host_time_ns();
-        let e = match enc.encode(frame.pixel_buffer(), ENCODE_TIMEOUT) {
+        let e = match enc.encode(frame.pixel_buffer(), sh.limit(ENCODE_TIMEOUT)) {
             Ok(Some(e)) => e,
             Ok(None) => continue,
             Err(err) if enc.format == Codec::Hevc => {
@@ -858,7 +1002,7 @@ fn stream(
                     return Ok(Next::Picture);
                 }
                 enc = new_encoder(w, h, fps, &cfg, quirks, enc.bitrate, false)?;
-                let _ = info.send(info_msg(&enc));
+                sent_info = false;
                 pending = Some(shown_at);
                 continue;
             }
@@ -898,8 +1042,25 @@ fn stream(
             }
         }
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        let outcome = tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us);
-        if let SubmitOutcome::Accepted(f) = outcome && crate::trace::on() {
+        cap.check_running()?;
+        if !sent_info && source.should_reopen(true)? { return Ok(Next::Capture); }
+        if sh.stop.load(Ordering::Relaxed) || sh.target_window_changed.load(Ordering::Acquire)
+            || crate::privacy::cover_gen() != cover_gen { return Ok(Next::Capture); }
+        sh.recovery().check(Instant::now())?;
+        let Some(outcome) = source.submit(sh, generation, *rect, ||
+            tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us))
+        else { return Ok(Next::Capture); };
+        let Some(f) = sh.recovery().submitted(outcome) else {
+            if !sent_info { sh.want_key.store(true, Ordering::Relaxed); }
+            continue;
+        };
+        if !sent_info && let Some((rev, msg)) = crate::monitors::ready_message(&sh.monitors, generation) {
+            // The viewer needs host_mac before it can accept a physical privacy roster.
+            let _ = info.send((generation, Some(rev), info_msg(&enc)));
+            let _ = info.send((generation, Some(rev), msg));
+            sent_info = true;
+        }
+        if crate::trace::on() {
             crate::trace::mark(f, "update", Some(shown_at as i64));
             crate::trace::mark(f, "enc_start", Some(enc_start_ns as i64));
             crate::trace::mark(f, "encoded", Some(encoded_ns as i64));
