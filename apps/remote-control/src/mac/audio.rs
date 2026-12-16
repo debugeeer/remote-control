@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Result, bail};
@@ -252,19 +252,21 @@ fn pct_to_scalar(pct: u8) -> f32 {
 /// prior volume or mute state is not restored on disconnect.
 pub struct HostVolumeGuard {
     target: u8,
+    last_attempted: Option<(u32, u8)>,
     last_applied: Option<(u32, u8)>,
     last_reported: Option<(u8, bool)>,
-    apply_failed: bool,
 }
 
 impl HostVolumeGuard {
     pub fn new() -> Self {
-        Self { target: HOST_VOL_UNCHANGED, last_applied: None, last_reported: None, apply_failed: false }
+        Self { target: HOST_VOL_UNCHANGED, last_attempted: None, last_applied: None, last_reported: None }
     }
 
     pub fn invalidate_applied(&mut self) {
-        self.last_applied = None;
-        self.apply_failed = false;
+        // A repeated command may reassert a successful write, not a rejected one.
+        if self.last_applied.take().is_some() {
+            self.last_attempted = None;
+        }
     }
 
     pub fn is_output_silenced(&self) -> bool {
@@ -273,45 +275,29 @@ impl HostVolumeGuard {
 
     pub fn set_target(&mut self, target: u8) -> Option<(u8, bool)> {
         let target = normalize_host_target(target);
-        let prev_target = self.target;
+        if self.target == target && (target == HOST_VOL_UNCHANGED || self.last_attempted.is_some()) {
+            return None;
+        }
         self.target = target;
-        if target == HOST_VOL_UNCHANGED {
-            self.apply_failed = false;
-            if prev_target == HOST_VOL_UNCHANGED && self.last_applied.is_none() {
-                return None;
-            }
-            self.last_applied = None;
-            return self.sample_state();
-        }
-        if self.last_applied.is_some_and(|(_, t)| t == target) {
-            return None;
-        }
-        if self.apply_failed && prev_target == target {
-            return None;
-        }
-        self.apply_target()
+        self.last_attempted = None;
+        self.last_applied = None;
+        self.sample_state(false)
     }
 
     pub fn poll(&mut self) -> Option<(u8, bool)> {
-        if self.target <= 100
-            && let Some(dev) = default_output_device()
-            && self.last_applied.map(|(d, _)| d) != Some(dev)
-        {
-            return self.apply_target();
-        }
-        self.sample_state()
+        self.sample_state(true)
     }
 
-    fn apply_target(&mut self) -> Option<(u8, bool)> {
-        let target = self.target;
-        if target > 100 {
-            return None;
+    fn apply_once(&mut self, dev: u32, write: impl FnOnce(u32, u8) -> bool) {
+        let key = (dev, self.target);
+        if self.target <= 100 && self.last_attempted != Some(key) {
+            self.last_attempted = Some(key);
+            self.last_applied = write(dev, self.target).then_some(key);
         }
-        let Some(dev) = default_output_device() else {
-            self.apply_failed = true;
-            return None;
-        };
-        let ok = if target == 0 {
+    }
+
+    fn write_target(dev: u32, target: u8) -> bool {
+        if target == 0 {
             write_mute(dev, true) || write_volume(dev, 0.0)
         } else {
             let v = write_volume(dev, pct_to_scalar(target));
@@ -322,18 +308,13 @@ impl HostVolumeGuard {
                 read_mute(dev) != Some(true)
             };
             (v || (can_mute && read_volume(dev).is_none())) && unmute_ok
-        };
-        if !ok {
-            self.apply_failed = true;
-            return None;
         }
-        self.apply_failed = false;
-        self.last_applied = Some((dev, target));
-        self.sample_state()
     }
 
-    fn sample_state(&mut self) -> Option<(u8, bool)> {
+    fn sample_state(&mut self, polling: bool) -> Option<(u8, bool)> {
         let dev = default_output_device()?;
+        self.apply_once(dev, Self::write_target);
+        // Sample the same device even when hardware rejected or quantized a write.
         let vol = read_volume(dev).map(scalar_to_pct);
         let mute = read_mute(dev);
         let state = match (vol, mute) {
@@ -341,11 +322,15 @@ impl HostVolumeGuard {
             (None, Some(m)) => (self.last_reported.map(|(v, _)| v).unwrap_or(100), m),
             (None, None) => return None,
         };
-        if self.last_reported == Some(state) {
-            return None;
-        }
-        self.last_reported = Some(state);
-        Some(state)
+        self.report(state, polling)
+    }
+
+    fn report(&mut self, state: (u8, bool), polling: bool) -> Option<(u8, bool)> {
+        let changed = self.last_reported.replace(state) != Some(state);
+        // There is no mouse-up on the wire. Even a delayed one-shot can land
+        // during a long drag. Use the existing 1 Hz poll while a volume target
+        // is active; command echoes and passive monitoring remain deduplicated.
+        (changed || (polling && self.target <= 100)).then_some(state)
     }
 }
 
@@ -530,7 +515,9 @@ impl CaptureLoop {
             log!("audio capture: {backend} {cap_rate} Hz -> {target_rate} Hz ({mode})");
 
             let mut last_ch = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
-            let mut last_dev_check = Instant::now();
+            // Unlike Instant on macOS, wall time includes sleep. Recheck before
+            // emitting the first buffered packet after a wake or clock jump.
+            let mut last_dev_check = SystemTime::now();
             let mut last_tap_cb = cap.tap_callbacks().unwrap_or(0);
             let mut last_tap_cb_at = Instant::now();
             let frame_samples = if cur_lossless { (target_rate as usize / 100).max(1) } else { FRAME_SAMPLES };
@@ -582,6 +569,18 @@ impl CaptureLoop {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break 'reopen,
+                }
+                if last_dev_check.elapsed().unwrap_or(Duration::MAX) >= Duration::from_secs(1) {
+                    last_dev_check = SystemTime::now();
+                    if let Some((volume, muted)) = vol_guard.poll()
+                        && !emit(CaptureEvent::HostState { volume, muted })
+                    {
+                        return Ok(());
+                    }
+                    if let CaptureGuard::Tap(tap) = &cap && tap.format_changed() {
+                        log!("audio capture: output device or tap format changed; reopening");
+                        break 'reopen;
+                    }
                 }
                 if let Some(cb) = cap.tap_callbacks() {
                     if cb != last_tap_cb {
@@ -637,15 +636,6 @@ impl CaptureLoop {
                 }
                 if consumed > 0 {
                     pcm_acc.drain(..consumed);
-                }
-
-                if last_dev_check.elapsed() >= Duration::from_secs(1) {
-                    last_dev_check = Instant::now();
-                    if let Some((volume, muted)) = vol_guard.poll()
-                        && !emit(CaptureEvent::HostState { volume, muted })
-                    {
-                        return Ok(());
-                    }
                 }
             }
 
@@ -1266,6 +1256,38 @@ mod tests {
         assert!(!should_use_tap(true, false, true));
         assert!(!should_use_tap(true, true, false));
         assert!(!should_use_tap(true, true, true));
+    }
+
+    #[test]
+    fn rejected_volume_writes_wait_for_a_new_device_or_target() {
+        let mut g = HostVolumeGuard::new();
+        g.target = 42;
+        g.apply_once(7, |_, _| false);
+        assert_eq!(g.last_attempted, Some((7, 42)));
+        assert_eq!(g.last_applied, None);
+        g.invalidate_applied();
+        g.apply_once(7, |_, _| panic!("repeated write"));
+        assert_eq!(g.report((68, false), true), Some((68, false)));
+        g.apply_once(8, |_, _| true);
+        assert_eq!(g.last_applied, Some((8, 42)));
+        g.target = 30;
+        g.apply_once(8, |_, _| false);
+        assert_eq!(g.last_attempted, Some((8, 30)));
+        g.apply_once(8, |_, _| panic!("repeated write after an earlier success"));
+    }
+
+    #[test]
+    fn volume_poll_resyncs_even_if_the_viewer_dropped_multiple_reports() {
+        let mut g = HostVolumeGuard::new();
+        let actual = (68, true);
+        assert_eq!(g.report(actual, true), Some(actual));
+        assert_eq!(g.report(actual, true), None); // Passive, no volume target.
+        g.target = 42;
+        assert_eq!(g.report(actual, false), None); // Unchanged command echo.
+        assert_eq!(g.report(actual, true), Some(actual)); // Still dragging.
+        assert_eq!(g.report(actual, true), Some(actual)); // Released since last poll.
+        assert_eq!(g.report((43, false), false), Some((43, false)));
+        assert_eq!(g.report((43, false), false), None);
     }
 
     #[test]

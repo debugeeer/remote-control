@@ -37,6 +37,7 @@ const SCOPE_INPUT: u32 = fcc(b"inpt");
 const ELEMENT_MAIN: u32 = 0;
 
 const PROP_TRANSLATE_PID_TO_PROCESS: u32 = fcc(b"id2p");
+const PROP_DEFAULT_OUTPUT: u32 = fcc(b"dOut");
 const PROP_TAP_FORMAT: u32 = fcc(b"tfmt");
 const PROP_STREAM_FORMAT: u32 = fcc(b"sfmt");
 const PROP_DEVICE_STREAMS: u32 = fcc(b"stm#");
@@ -70,7 +71,7 @@ struct PropAddr {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct AudioStreamBasicDescription {
     sample_rate: f64,
     format_id: u32,
@@ -370,6 +371,25 @@ fn query_input_format(agg_id: u32, tap_asbd: Option<AudioStreamBasicDescription>
     Ok(asbd)
 }
 
+// The aggregate may continue reporting its previous format while a device
+// changes. Track both descriptors and the route, not just the rounded rate.
+#[derive(Default, PartialEq)]
+struct InputFormat {
+    output: Option<u32>,
+    tap: Option<AudioStreamBasicDescription>,
+    input: AudioStreamBasicDescription,
+}
+
+impl InputFormat {
+    fn read(agg_id: u32, tap_id: u32) -> Result<Self> {
+        let output = get_prop(SYSTEM_OBJECT, PROP_DEFAULT_OUTPUT, SCOPE_GLOBAL, ELEMENT_MAIN, 0u32);
+        let tap = get_prop(tap_id, PROP_TAP_FORMAT, SCOPE_GLOBAL, ELEMENT_MAIN, AudioStreamBasicDescription::default())
+            .filter(is_valid_asbd);
+        let input = query_input_format(agg_id, tap)?;
+        Ok(Self { output, tap, input })
+    }
+}
+
 /// Converts raw CoreAudio `AudioBuffer` slices (interleaved or non-interleaved f32 PCM)
 /// into interleaved `Vec<f32>` and the resolved channel count.
 fn extract_interleaved_f32(buffers: &[(&[f32], u32)], expected_channels: u16, non_interleaved: bool) -> Option<(u16, Vec<f32>)> {
@@ -424,36 +444,41 @@ unsafe extern "C" fn io_proc(
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = unsafe { &*(in_client_data as *const IoContext) };
-        if ctx.stopped.load(Ordering::Relaxed) {
+        if ctx.stopped.load(Ordering::Acquire) {
             return;
         }
-        ctx.callbacks.fetch_add(1, Ordering::Relaxed);
         // Never block or allocate on the real-time audio thread if the sink is contended.
         let Ok(mut sink) = ctx.sink.try_lock() else {
             return;
         };
-        let count = unsafe { (*in_input_data).count as usize };
-        if count == 0 {
+        let n = unsafe { (*in_input_data).count as usize };
+        if !(1..=8).contains(&n) {
             return;
         }
-        let n = count.min(8);
         let raw_buffers = unsafe {
             let ptr = std::ptr::addr_of!((*in_input_data).buffers) as *const AudioBuffer;
             std::slice::from_raw_parts(ptr, n)
         };
         let mut slices: [(&[f32], u32); 8] = [(&[], 0); 8];
         for (slot, b) in slices.iter_mut().zip(raw_buffers.iter()) {
-            let len = if b.data.is_null() { 0 } else { b.size as usize / std::mem::size_of::<f32>() };
-            let slice = if len > 0 {
-                unsafe { std::slice::from_raw_parts(b.data as *const f32, len) }
-            } else {
-                &[]
-            };
-            *slot = (slice, b.channels);
+            let data = b.data.cast::<f32>();
+            let bytes = b.size as usize;
+            if data.is_null() || bytes == 0 {
+                *slot = (&[], b.channels); // Keep the plane's position for zero filling.
+                continue;
+            }
+            if !data.is_aligned() || bytes % size_of::<f32>() != 0 {
+                return;
+            }
+            *slot = (unsafe { std::slice::from_raw_parts(data, bytes / size_of::<f32>()) }, b.channels);
         }
         let Some((channels, samples)) = extract_interleaved_f32(&slices[..n], ctx.channels, ctx.non_interleaved) else {
             return;
         };
+        if channels != ctx.channels || samples.is_empty() || ctx.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        ctx.callbacks.fetch_add(1, Ordering::Relaxed);
         sink(Sound { rate: ctx.rate, channels, samples });
     }));
     0
@@ -467,7 +492,7 @@ pub struct Capture {
     proc_id: Option<*mut c_void>,
     ctx: *mut IoContext,
     destroy_tap: DestroyProcessTapFn,
-    sample_rate: u32,
+    format: InputFormat,
 }
 
 // SAFETY: CoreAudio IDs, IOProcID, function pointer, and uniquely owned IoContext
@@ -486,17 +511,15 @@ impl Capture {
             proc_id: None,
             ctx: std::ptr::null_mut(),
             destroy_tap: syms.destroy_tap,
-            sample_rate: 0,
+            format: InputFormat::default(),
         };
 
-        let tap_asbd = get_prop(tap_id, PROP_TAP_FORMAT, SCOPE_GLOBAL, ELEMENT_MAIN, AudioStreamBasicDescription::default());
         cap.agg_id = create_aggregate_device(&tap_uid)?;
-
-        let asbd = query_input_format(cap.agg_id, tap_asbd)?;
-        let sample_rate = asbd.sample_rate.round() as u32;
+        cap.format = InputFormat::read(cap.agg_id, tap_id)?;
+        let asbd = cap.format.input;
+        let sample_rate = cap.sample_rate();
         let channels = asbd.channels_per_frame.clamp(1, 8) as u16;
         let non_interleaved = (asbd.format_flags & FLAG_IS_NON_INTERLEAVED) != 0;
-        cap.sample_rate = sample_rate;
 
         let ctx = Box::into_raw(Box::new(IoContext {
             rate: sample_rate,
@@ -524,7 +547,19 @@ impl Capture {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.format.input.sample_rate.round() as u32
+    }
+
+    // On the capture loop, never the realtime IOProc. A failed re-read also
+    // invalidates queued data: reopening starts with a fresh channel and DSP.
+    pub fn format_changed(&self) -> bool {
+        match InputFormat::read(self.agg_id, self.tap_id) {
+            Ok(current) => current != self.format,
+            Err(e) => {
+                crate::log!("audio capture: tap format recheck failed: {e:#}");
+                true
+            }
+        }
     }
 
     pub fn callbacks_seen(&self) -> u64 {
@@ -540,47 +575,153 @@ impl Capture {
         }
         get_prop(self.agg_id, PROP_DEVICE_IS_ALIVE, SCOPE_GLOBAL, ELEMENT_MAIN, 1u32).is_some_and(|alive| alive == 0)
     }
-}
 
-impl Drop for Capture {
-    fn drop(&mut self) {
+    fn close(&mut self) {
+        let ctx = std::mem::replace(&mut self.ctx, std::ptr::null_mut());
+        let agg = std::mem::take(&mut self.agg_id);
+        let tap = std::mem::take(&mut self.tap_id);
         unsafe {
-            if !self.ctx.is_null() {
-                (*self.ctx).stopped.store(true, Ordering::Relaxed);
+            if !ctx.is_null() {
+                (*ctx).stopped.store(true, Ordering::Release);
             }
-            let mut destroy_ok = true;
+            let mut unregistered = true;
             if let Some(proc_id) = self.proc_id.take() {
-                let stop_st = AudioDeviceStop(self.agg_id, proc_id);
-                let destroy_st = AudioDeviceDestroyIOProcID(self.agg_id, proc_id);
-                if destroy_st != 0 {
-                    destroy_ok = false;
-                    crate::log!(
-                        "audio capture: Core Audio Process Tap teardown failed (stop={stop_st}, destroy_ioproc={destroy_st}); leaking callback context to avoid UAF"
-                    );
+                log_status("AudioDeviceStop", agg, AudioDeviceStop(agg, proc_id));
+                unregistered = log_status("AudioDeviceDestroyIOProcID", agg, AudioDeviceDestroyIOProcID(agg, proc_id));
+            }
+            if agg != 0 {
+                log_status("AudioHardwareDestroyAggregateDevice", agg, AudioHardwareDestroyAggregateDevice(agg));
+            }
+            if tap != 0 {
+                log_status("AudioHardwareDestroyProcessTap", tap, (self.destroy_tap)(tap));
+            }
+            // Even a successful Stop does not unregister the callback.
+            if !ctx.is_null() {
+                if unregistered {
+                    drop(Box::from_raw(ctx));
+                } else {
+                    crate::log!("audio capture: retaining stopped IOProc context to avoid use-after-free");
                 }
-            }
-            if self.agg_id != 0 {
-                AudioHardwareDestroyAggregateDevice(self.agg_id);
-                self.agg_id = 0;
-            }
-            if self.tap_id != 0 {
-                (self.destroy_tap)(self.tap_id);
-                self.tap_id = 0;
-            }
-            // Only free the callback context when IOProc unregistration succeeded.
-            if !self.ctx.is_null() {
-                if destroy_ok {
-                    drop(Box::from_raw(self.ctx));
-                }
-                self.ctx = std::ptr::null_mut();
             }
         }
     }
 }
 
+fn log_status(operation: &str, id: u32, status: i32) -> bool {
+    if status != 0 {
+        crate::log!("audio capture: {operation}({id}) failed (OSStatus {status})");
+    }
+    status == 0
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::extract_interleaved_f32;
+    use super::*;
+
+    #[test]
+    fn only_complete_frames_count_as_callbacks() {
+        let ctx = IoContext {
+            rate: 48_000, channels: 2, non_interleaved: false,
+            stopped: AtomicBool::new(false), callbacks: AtomicU64::new(0),
+            sink: Mutex::new(Box::new(|_| {})),
+        };
+        let null = std::ptr::null_mut();
+        let run = |list: *const AudioBufferListHeader| unsafe {
+            io_proc(0, null, list, null, null, null, std::ptr::addr_of!(ctx).cast_mut().cast());
+            ctx.callbacks.load(Ordering::Relaxed)
+        };
+        let mut list = AudioBufferListHeader {
+            count: 0,
+            buffers: [AudioBuffer { channels: 2, size: 8, data: null }],
+        };
+        assert_eq!(run(std::ptr::null()), 0);
+        assert_eq!(run(&list), 0);
+        list.count = 1;
+        assert_eq!(run(&list), 0);
+        let mut stereo = [0.0f32; 2];
+        list.buffers[0].data = stereo.as_mut_ptr().cast();
+        list.buffers[0].size = 4; // Half a stereo frame.
+        assert_eq!(run(&list), 0);
+        list.buffers[0].size = 8;
+        let guard = ctx.sink.lock().unwrap();
+        assert_eq!(run(&list), 0);
+        drop(guard);
+        assert_eq!(run(&list), 1); // Silence is still a valid frame.
+        ctx.stopped.store(true, Ordering::Release);
+        assert_eq!(run(&list), 1);
+    }
+
+    #[test]
+    fn callback_zero_fills_a_missing_plane_but_skips_an_empty_packet() {
+        #[repr(C)]
+        struct Stereo { count: u32, buffers: [AudioBuffer; 2] }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = IoContext {
+            rate: 48_000, channels: 2, non_interleaved: true,
+            stopped: AtomicBool::new(false), callbacks: AtomicU64::new(0),
+            sink: Mutex::new(Box::new(move |sound| tx.send(sound.samples).unwrap())),
+        };
+        let null = std::ptr::null_mut();
+        let run = |list: &Stereo| unsafe {
+            io_proc(0, null, std::ptr::from_ref(list).cast(), null, null, null, std::ptr::addr_of!(ctx).cast_mut().cast());
+            ctx.callbacks.load(Ordering::Relaxed)
+        };
+        let mut right = [0.5f32, -0.25];
+        let mut list = Stereo { count: 2, buffers: [
+            AudioBuffer { channels: 1, size: 8, data: null },
+            AudioBuffer { channels: 1, size: 0, data: right.as_mut_ptr().cast() },
+        ] };
+        assert_eq!(run(&list), 0);
+        assert!(rx.try_recv().is_err());
+        list.buffers[1].size = 8;
+        assert_eq!(run(&list), 1);
+        assert_eq!(rx.try_recv().unwrap(), [0.0, 0.5, 0.0, -0.25]);
+        list.buffers[0] = AudioBuffer { channels: 1, size: 0, data: right.as_mut_ptr().cast() };
+        list.buffers.swap(0, 1);
+        assert_eq!(run(&list), 2);
+        assert_eq!(rx.try_recv().unwrap(), [0.5, 0.0, -0.25, 0.0]);
+    }
+
+    #[test]
+    fn format_snapshot_detects_route_and_layout_changes() {
+        let pcm = AudioStreamBasicDescription {
+            sample_rate: 48_000.0, channels_per_frame: 2, ..Default::default()
+        };
+        let snapshot = || InputFormat { output: Some(1), tap: Some(pcm), input: pcm };
+        let mut current = snapshot();
+        assert!(current == snapshot());
+        current.output = Some(2);
+        assert!(current != snapshot());
+        current = snapshot();
+        current.input.sample_rate = 44_100.0;
+        assert!(current != snapshot());
+        current = snapshot();
+        current.tap.as_mut().unwrap().format_flags ^= FLAG_IS_NON_INTERLEAVED;
+        assert!(current != snapshot());
+    }
+
+    #[test]
+    fn partial_start_can_close_twice_after_a_teardown_error() {
+        static DESTROYS: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn fail_destroy(_: u32) -> i32 {
+            DESTROYS.fetch_add(1, Ordering::Relaxed);
+            -1
+        }
+        let mut cap = Capture {
+            tap_id: 11, agg_id: 0, proc_id: None, ctx: std::ptr::null_mut(),
+            destroy_tap: fail_destroy, format: InputFormat::default(),
+        };
+        cap.close();
+        assert!(cap.stopped());
+        drop(cap);
+        assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn extract_interleaved_stereo_and_mono() {
