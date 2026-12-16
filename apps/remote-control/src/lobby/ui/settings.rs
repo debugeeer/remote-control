@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(windows)]
 impl App {
     pub(super) fn cancel_hotkey_recording(&mut self) {
         if self.recording.take().is_some() {
@@ -44,8 +43,11 @@ impl App {
                 }
             }
         }
-        let boss_summary = keys.get(Action::Boss).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.to_string());
-        let fs_summary = keys.get(Action::Fullscreen).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.to_string());
+        let boss_summary = keys.get(Action::Boss).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.label());
+        let fs_summary = keys.get(Action::Fullscreen).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.label());
+        #[cfg(target_os = "macos")]
+        let summary = format!("{} {boss_summary} · {} {fs_summary}", tr("最小化", "Minimize"), tr("全屏", "Fullscreen"));
+        #[cfg(windows)]
         let summary = if is_en() {
             format!("Boss {boss_summary} · Fullscreen {fs_summary}")
         } else {
@@ -86,7 +88,14 @@ impl App {
                     ui.set_width(ui.available_width());
                     for (i, action) in Action::ALL.into_iter().enumerate() {
                         let label = match action {
+                            #[cfg(windows)]
                             Action::Boss => tr("老板键（全局）", "Boss mode (global)"),
+                            #[cfg(target_os = "macos")]
+                            Action::Boss if current_rec.is_none() && keys.get(action).is_some()
+                                && !super::super::tray::boss_registered() =>
+                                tr("最小化窗口（全局键不可用）", "Minimize (global unavailable)"),
+                            #[cfg(target_os = "macos")]
+                            Action::Boss => tr("最小化 / 恢复本机窗口（全局）", "Minimize / restore local windows (global)"),
                             Action::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
                             Action::Release => tr("释放键鼠焦点", "Release input"),
                             Action::Sas => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
@@ -120,7 +129,7 @@ impl App {
                                 } else {
                                     let text = binding.map_or_else(
                                         || tr("未设置", "Disabled").to_owned(),
-                                        |h| h.to_string(),
+                                        |h| h.label(),
                                     );
                                     let btn = if binding.is_some() {
                                         Btn::new(&text)
@@ -406,7 +415,6 @@ impl App {
                     });
             });
         }
-        #[cfg(windows)]
         if !backend::PREVIEW { self.hotkey_settings(ui); }
         ui.add_space(22.0);
         set_head(ui, tr("网络与发现", "Network & Discovery"), None);

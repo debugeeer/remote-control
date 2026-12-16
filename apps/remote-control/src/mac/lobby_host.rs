@@ -51,6 +51,63 @@ pub trait LobbyApp {
     fn ui(&mut self, ui: &mut egui::Ui);
     fn on_close(&mut self, ctx: &egui::Context);
     fn on_exit(&mut self);
+    fn on_focus_lost(&mut self);
+}
+
+thread_local! {
+    static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORDED: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
+    static CONSUMED: std::cell::Cell<Option<PhysicalKey>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn record_hotkey(active: bool) {
+    RECORDING.set(active);
+    RECORDED.set(None);
+}
+
+pub(super) fn recorded_hotkey() -> Option<(u8, u8)> {
+    RECORDED.take()
+}
+
+// Consult only the current focused key-down when winit loses the ISO distinction.
+fn current_key_down() -> Option<u16> {
+    use objc2_app_kit::{NSApplication, NSEventType};
+    let mtm = objc2::MainThreadMarker::new()?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    if event.r#type() != NSEventType::KeyDown || event.isARepeat() || !event.window(mtm)?.isKeyWindow() {
+        return None;
+    }
+    Some(event.keyCode())
+}
+
+// Handle only events in the focused settings window, ahead of egui, paste and ⌘W.
+fn record_event(key: &winit::event::KeyEvent, mods: ModifiersState, synthetic: bool) -> bool {
+    if CONSUMED.get() == Some(key.physical_key) {
+        if key.state.is_pressed() && key.repeat {
+            return true;
+        }
+        CONSUMED.set(None);
+        if !key.state.is_pressed() {
+            return true;
+        }
+    }
+    if !RECORDING.get() {
+        return false;
+    }
+    if !synthetic && key.state.is_pressed() && !key.repeat && RECORDED.get().is_none()
+        && !matches!(key.physical_key, PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight
+            | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight
+            | KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::Fn | KeyCode::CapsLock))
+    {
+        // Zero goes through the shared unsupported-key error, never a silent alias.
+        let vk = crate::hotkeys::mac::recorded_vk(key.physical_key, current_key_down).unwrap_or(0);
+        let local = crate::keys::Mods {
+            ctrl: mods.control_key(), alt: mods.alt_key(), shift: mods.shift_key(), win: mods.super_key(),
+        };
+        RECORDED.set(Some((vk, local.bits())));
+        CONSUMED.set(Some(key.physical_key));
+    }
+    true
 }
 
 pub struct Config {
@@ -218,6 +275,7 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> Color32 {
 /// The wash under the lobby: the base colour, tinted towards the theme's
 /// glow colours at the corners.
 fn paint_ambient(ctx: &egui::Context, bg: &BgAmbient) {
+    if bg.solid { return; }
     let rect = ctx.content_rect();
     let k = (0.16 * bg.glow_boost.max(0.5) * bg.vivid.max(0.5)).clamp(0.0, 0.35);
     let mut mesh = epaint::Mesh::default();
@@ -244,6 +302,8 @@ struct ActiveHost<A: LobbyApp> {
     app: A,
     next_repaint: Option<Instant>,
     modifiers: ModifiersState,
+    group_minimized: bool,
+    restore_lobby: bool,
 }
 
 impl<A: LobbyApp> ActiveHost<A> {
@@ -331,7 +391,26 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
     }
 
+    fn set_group_minimized(&mut self, minimize: bool) {
+        if self.group_minimized == minimize {
+            return;
+        }
+        self.group_minimized = minimize;
+        if minimize {
+            self.restore_lobby = self.drawable();
+            if self.restore_lobby {
+                self.app.on_focus_lost();
+                self.window.set_minimized(true);
+            }
+        } else if std::mem::take(&mut self.restore_lobby) {
+            self.window.set_minimized(false);
+            self.window.request_redraw();
+        }
+        tray::set_group_minimized(minimize);
+    }
+
     fn show(&mut self) {
+        self.set_group_minimized(false);
         self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.focus_window();
@@ -426,6 +505,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
             app,
             next_repaint: None,
             modifiers: ModifiersState::empty(),
+            group_minimized: false,
+            restore_lobby: false,
         };
         // The first frame while hidden, so the window appears already drawn.
         host.paint(event_loop);
@@ -457,7 +538,19 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         match event {
             UserEvent::RequestRepaint { when } => host.schedule_repaint(when),
             UserEvent::Tray(tray::Cmd::Show) => host.show(),
-            UserEvent::Tray(tray::Cmd::Hide) => host.window.set_visible(false),
+            UserEvent::Tray(tray::Cmd::Hide) => {
+                host.restore_lobby = false;
+                host.window.set_visible(false);
+            }
+            UserEvent::Tray(tray::Cmd::ToggleGroup) => host.set_group_minimized(!host.group_minimized),
+            UserEvent::Tray(tray::Cmd::Restore) => {
+                if host.group_minimized {
+                    host.set_group_minimized(false);
+                } else {
+                    // A previous lobby may have exited before broadcasting restore.
+                    tray::set_group_minimized(false);
+                }
+            }
             UserEvent::Refresh => {
                 host.window.set_theme(Some(winit_theme()));
                 host.schedule_repaint(Instant::now());
@@ -478,6 +571,18 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
             WindowEvent::ModifiersChanged(m) => {
                 host.modifiers = m.state();
                 let _ = host.egui_state.on_window_event(&host.window, &event);
+            }
+            WindowEvent::Focused(false) => {
+                host.app.on_focus_lost();
+                host.modifiers = ModifiersState::empty();
+                CONSUMED.set(None);
+                let _ = host.egui_state.on_window_event(&host.window, &event);
+                host.schedule_repaint(Instant::now());
+            }
+            WindowEvent::KeyboardInput { event: ref k, is_synthetic, .. }
+                if record_event(k, host.modifiers, is_synthetic) =>
+            {
+                host.schedule_repaint(Instant::now());
             }
             // ⌘W closes the window (to the menu bar), as everywhere on a Mac.
             WindowEvent::KeyboardInput { event: ref k, .. }
@@ -530,6 +635,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         let Some(host) = self.host.as_mut() else {
             return;
         };
+        tray::set_drawable(host.drawable());
         if let Some(when) = host.next_repaint
             && when <= Instant::now()
         {
@@ -547,6 +653,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(host) = self.host.as_mut() {
             host.app.on_exit();
+            host.set_group_minimized(false);
+            let _ = tray::set_boss_key(None);
         }
         // ⌘Q (the app menu's Quit): end the sessions with a reason first.
         tray::quit();

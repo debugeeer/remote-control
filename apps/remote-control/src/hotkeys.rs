@@ -90,6 +90,15 @@ impl Hotkey {
     pub(crate) fn modifiers(self) -> u8 {
         self.mods
     }
+
+    /// UI only. Keep the canonical settings and IPC spelling platform independent.
+    #[cfg(win_mac_desktop)]
+    pub(crate) fn label(self) -> String {
+        #[cfg(target_os = "macos")]
+        { self.to_string().replace("Alt+", "Option+").replace("Win+", "Cmd+") }
+        #[cfg(windows)]
+        { self.to_string() }
+    }
 }
 
 impl std::str::FromStr for Hotkey {
@@ -242,7 +251,7 @@ impl Hotkeys {
     }
 
     /// Write five fields in Action::ALL order; use `-` for disabled.
-    #[cfg(all(windows, win_mac_desktop))]
+    #[cfg(win_mac_desktop)]
     pub(crate) fn parse_fields(fields: &[&str]) -> Result<Self, &'static str> {
         if fields.len() != Action::ALL.len() {
             return Err("expected five shortcut fields");
@@ -258,16 +267,91 @@ impl Hotkeys {
         self == Self::default()
     }
 
-    #[cfg(all(windows, win_mac_desktop))]
+    #[cfg(win_mac_desktop)]
     pub(crate) fn load_for_key(key_path: &std::path::Path) -> Self {
         crate::store::Settings::load(&crate::store::settings_path(key_path)).hotkeys
     }
 
-    #[cfg(all(windows, win_mac_desktop))]
+    #[cfg(win_mac_desktop)]
     pub(crate) fn ipc_fields(self) -> String {
         self.0
             .map(|h| h.map_or_else(|| "-".to_owned(), |h| h.to_string()))
             .join("\t")
+    }
+}
+
+/// Physical Apple key codes, shared by winit recording, Carbon and NSEvent.
+#[cfg(all(target_os = "macos", win_mac_desktop))]
+pub(crate) mod mac {
+    use winit::{keyboard::PhysicalKey, platform::scancode::PhysicalKeyExtScancode};
+
+    // Indexed by kVK_*; zero denotes an unmapped/modifier key, not the A key.
+    // Leave out ISO (10), keypad Enter (76) and JIS keypad comma (95):
+    // recording or registration would lose the original physical key.
+    const VK: [u8; 128] = [
+        b'A', b'S', b'D', b'F', b'H', b'G', b'Z', b'X', b'C', b'V',    0, b'B', b'Q', b'W', b'E', b'R',
+        b'Y', b'T', b'1', b'2', b'3', b'4', b'6', b'5', 0xbb, b'9', b'7', 0xbd, b'8', b'0', 0xdd, b'O',
+        b'U', 0xdb, b'I', b'P', 0x0d, b'L', b'J', 0xde, b'K', 0xba, 0xdc, 0xbc, 0xbf, b'N', b'M', 0xbe,
+        0x09, 0x20, 0xc0, 0x08,    0, 0x1b,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+        0x80, 0x6e,    0, 0x6a,    0, 0x6b,    0,    0,    0,    0,    0, 0x6f,    0,    0, 0x6d, 0x81,
+        0x82,    0, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x83, 0x68, 0x69,    0,    0,    0,
+        0x74, 0x75, 0x76, 0x72, 0x77, 0x78,    0, 0x7a,    0, 0x7c, 0x7f, 0x7d,    0, 0x79,    0, 0x7b,
+           0, 0x7e, 0x2d, 0x24, 0x21, 0x2e, 0x73, 0x23, 0x71, 0x22, 0x70, 0x25, 0x27, 0x28, 0x26,    0,
+    ];
+
+    pub(crate) fn vk(key: u16) -> Option<u8> {
+        VK.get(usize::from(key)).copied().filter(|&v| v != 0)
+    }
+
+    pub(crate) fn key_code(vk: u8) -> Option<u32> {
+        VK.iter().position(|&v| v != 0 && v == vk).map(|i| i as u32)
+    }
+
+    pub(crate) fn recorded_vk(key: PhysicalKey, current_key_down: impl FnOnce() -> Option<u16>) -> Option<u8> {
+        let code = u16::try_from(key.to_scancode()?).ok()?;
+        // winit maps both 10 and 50 to Backquote, then emits 50. Accept that
+        // one ambiguous key only when this AppKit key-down confirms it.
+        if code == 50 && current_key_down() != Some(code) {
+            return None;
+        }
+        vk(code)
+    }
+
+    #[test]
+    fn physical_shortcuts_share_one_round_trip() {
+        use super::{Action, Hotkeys};
+        for action in Action::ALL {
+            let key = Hotkeys::default().get(action).unwrap();
+            assert_eq!(vk(key_code(key.vk()).unwrap() as u16), Some(key.vk()));
+        }
+        assert_eq!(vk(36), Some(0x0d));
+        assert_eq!(key_code(0x0d), Some(36));
+        for code in [10, 76, 95] {
+            assert_eq!(vk(code), None);
+        }
+        assert_eq!(key_code(0xe2), None);
+        assert_eq!(key_code(0x6c), None);
+        let backquote = PhysicalKey::from_scancode(50);
+        assert_eq!(recorded_vk(backquote, || Some(10)), None);
+        assert_eq!(recorded_vk(backquote, || None), None);
+        assert_eq!(recorded_vk(backquote, || Some(50)), Some(0xc0));
+        for code in 0..128 {
+            let physical = PhysicalKey::from_scancode(u32::from(code));
+            assert_eq!(recorded_vk(physical, || Some(code)), vk(code), "key {code}");
+            if let Some(v) = vk(code) {
+                assert_eq!(physical.to_scancode(), Some(u32::from(code)));
+                assert_eq!(key_code(v), Some(u32::from(code)));
+            }
+        }
+        assert_eq!(key_code(b'A'), Some(0));
+        assert_eq!(vk(0x35), Some(0x1b));
+        assert_eq!(vk(0x36), None);
+        assert_eq!(vk(0x12), Some(b'1'));
+        assert_eq!(vk(0x53), Some(0x61));
+        assert_eq!(vk(0x7b), Some(0x25));
+        assert_eq!(vk(0x7c), Some(0x27));
+        assert_eq!(vk(0x5a), Some(0x83));
+        assert_eq!(vk(0xffff), None);
     }
 }
 
@@ -334,7 +418,7 @@ pub(crate) mod win {
     }
 
     /// Deterministic non-zero FNV-1a hash of the normalized `settings.txt` path,
-    /// scoping cross-process window messages to one device-key profile.
+    /// scoping cross-process window messages to one data directory.
     pub(crate) fn profile_hash(key_path: &Path) -> usize {
         let norm = crate::store::settings_path(key_path)
             .to_string_lossy()
@@ -506,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(windows, win_mac_desktop))]
+    #[cfg(win_mac_desktop)]
     fn ipc_preserves_disabled_last_field() {
         let keys = Hotkeys::default().with(Action::Quit, None).unwrap();
         let encoded = keys.ipc_fields();

@@ -118,6 +118,19 @@ pub(crate) fn shortcut(keys: Hotkeys, vk: u32, mods: Mods, boss: bool) -> Option
 }
 
 impl KeyRouter {
+    /// Command chords can lose their key-up. Return the stale scan to release
+    /// before dispatching a fresh press; repeats never start a new chord.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn appkit_down(&mut self, vk: u32, scan: u16, repeat: bool, mods: Mods, keys: Hotkeys) -> (Option<u16>, Route) {
+        if repeat {
+            let route = if self.remote.contains(&scan) { Route::Remote { scan, down: true } } else { Route::Drop };
+            return (None, route);
+        }
+        let release = self.remote.remove(&scan).then_some(scan);
+        self.shortcuts_down.remove(&scan);
+        (release, self.route(vk, scan, true, mods, keys))
+    }
+
     /// Local modifiers include keys the hook did not see go down.
     pub fn route(&mut self, vk: u32, scan: u16, down: bool, local: Mods, keys: Hotkeys) -> Route {
         if scan == 0 {
@@ -163,7 +176,7 @@ impl KeyRouter {
         self.remote.clear();
     }
 
-    /// Once the hook is removed, Windows owns the releases of swallowed keys.
+    /// Stop tracking swallowed chords when the hook or AppKit chord ends.
     pub fn reset_shortcuts(&mut self) {
         self.shortcuts_down.clear();
     }
@@ -196,6 +209,56 @@ mod tests {
         assert_eq!(router.route(0x0D, 0x1C, false, NONE, keys), Route::Remote { scan: 0x1C, down: false });
         assert_eq!(shortcut(keys, 0x0D, alt, false), None);
         assert_eq!(shortcut(keys, b'H'.into(), Mods { ctrl: true, alt: true, ..NONE }, false), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_shortcut_retriggers_after_missing_key_up_without_leaking_repeats() {
+        let mut r = KeyRouter::default();
+        let cmd = Mods { win: true, ..NONE };
+        let keys = Hotkeys::default().with(Action::Fullscreen, Some("Win+Z".parse().unwrap())).unwrap();
+        let hit = Route::Shortcut(Action::Fullscreen);
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), (None, hit));
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, cmd, keys), (None, Route::Drop));
+        // No Z-up, Command still held: a second physical Z-down must work.
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), (None, hit));
+        r.reset_shortcuts(); // Command released before Z
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, NONE, keys), (None, Route::Drop));
+        assert_eq!(r.route(VK_Z, 0x2C, false, NONE, keys), Route::Local);
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), (None, hit));
+        assert_eq!(r.route(VK_Z, 0x2C, false, cmd, keys), Route::Drop);
+        assert!(r.drain_remote().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forwarded_command_z_then(keys: Hotkeys, mods: Mods, action: Action) {
+        let mut r = KeyRouter::default();
+        let cmd = Mods { win: true, ..NONE };
+        let forwarded = (None, Route::Remote { scan: 0x2C, down: true });
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), forwarded);
+        // Changing modifiers during the original press does not reroute a repeat.
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, mods, keys), forwarded);
+        if !mods.win {
+            r.reset_shortcuts(); // flagsChanged: Command up, no Z-up.
+        }
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, mods, keys), (Some(0x2C), Route::Shortcut(action)));
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, mods, keys), (None, Route::Drop));
+        assert_eq!(r.route(VK_Z, 0x2C, false, mods, keys), Route::Drop);
+        assert!(r.drain_remote().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_command_z_up_before_shift_command_z() {
+        let keys = Hotkeys::default().with(Action::Fullscreen, Some("Shift+Win+Z".parse().unwrap())).unwrap();
+        forwarded_command_z_then(keys, Mods { shift: true, win: true, ..NONE }, Action::Fullscreen);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_command_z_up_before_default_release() {
+        let mods = Mods { ctrl: true, alt: true, shift: true, ..NONE };
+        forwarded_command_z_then(Hotkeys::default(), mods, Action::Release);
     }
 
     #[test]

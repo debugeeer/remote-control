@@ -47,15 +47,49 @@ pub struct Store {
     pub devices: Vec<Device>,
 }
 
+/// A lobby owns the data directory, not a particular device key. Resolve
+/// only the parent: the key may not exist yet, or be a symlink elsewhere.
+pub(crate) fn data_dir(key: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let dir = key.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if let Ok(base) = std::fs::canonicalize(dir) { return base; }
+
+    let path = std::env::current_dir().map_or_else(|_| dir.to_owned(), |cwd| cwd.join(dir));
+    for parent in path.ancestors().skip(1) {
+        let Ok(mut base) = std::fs::canonicalize(parent) else { continue; };
+        // Once ".." consumes the missing tail, the next entry may be a symlink again.
+        let mut tail = Vec::new();
+        for part in path.strip_prefix(parent).unwrap().components() {
+            match part {
+                Component::ParentDir => {
+                    if tail.pop().is_none() { base.pop(); }
+                }
+                Component::Normal(c) => {
+                    if tail.is_empty() && let Ok(dir) = base.join(c).canonicalize() {
+                        base = dir;
+                    } else {
+                        tail.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        base.extend(tail);
+        return base;
+    }
+    path
+}
+
 pub fn devices_path(key: &Path) -> PathBuf {
-    key.with_file_name("devices.txt")
+    data_dir(key).join("devices.txt")
 }
 
 #[path = "hotkeys.rs"]
 pub(crate) mod hotkeys;
 
 pub fn settings_path(key: &Path) -> PathBuf {
-    key.with_file_name("settings.txt")
+    data_dir(key).join("settings.txt")
 }
 
 const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses";
@@ -109,12 +143,24 @@ pub(crate) fn write_atomic_with(path: &Path, content: &[u8], options: &std::fs::
     res
 }
 
-/// The same on Unix, with `flock` on the companion lock file.
-#[cfg(all(unix, any(test, win_mac_desktop)))]
+/// Serialize a read-modify-write across threads and processes using the
+/// companion lock, which survives atomic replacement of the data file.
+#[cfg(any(windows, test, win_mac_desktop))]
 pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
 where
     F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
 {
+    with_file_lock(path, || {
+        let current = std::fs::read_to_string(path).ok();
+        if let Some(next) = f(current.as_deref()) {
+            write_atomic(path, &next)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     use std::os::fd::AsRawFd;
 
     if let Some(dir) = path.parent()
@@ -135,23 +181,11 @@ where
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("lock {}", lock_path.display()));
     }
-    let current = std::fs::read_to_string(path).ok();
-    if let Some(next) = f(current.as_deref()) {
-        write_atomic(path, &next)?;
-    }
-    drop(lock_file);
-    Ok(())
+    f()
 }
 
-/// Serializes a read-modify-write cycle on `path` across processes and threads
-/// using a companion `.<name>.lock` file locked with `LockFileEx`, then writes
-/// atomically via [`write_atomic`]. Returning `None` from `f` leaves `path`
-/// untouched.
 #[cfg(windows)]
-pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
-where
-    F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
-{
+fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,
@@ -192,12 +226,7 @@ where
         }
     }
     let _guard = UnlockGuard { _file: lock_file, handle };
-
-    let current = std::fs::read_to_string(path).ok();
-    if let Some(next) = f(current.as_deref()) {
-        write_atomic(path, &next)?;
-    }
-    Ok(())
+    f()
 }
 
 fn addrs(field: Option<&str>) -> Vec<SocketAddr> {
@@ -451,12 +480,23 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
+        Self::try_load(path).ok().flatten().unwrap_or_default()
+    }
+
+    /// A missing profile may be created. A read failure must never turn into
+    /// a defaults-only overwrite during an update.
+    pub(crate) fn try_load(path: &Path) -> Result<Option<Self>> {
         let mut s = Settings::default();
         // A relay another computer gave this one (older versions): not this
         // computer's own, so it goes; paste the relay's code to use it.
         let mut given: Vec<Vec<RelayUrl>> = Vec::new();
         let mut hotkey_values = hotkeys::Action::ALL.map(|a| Ok(s.hotkeys.get(a)));
-        if let Ok(text) = std::fs::read_to_string(path) {
+        {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
             for line in text.lines() {
                 match line.split_once('=') {
                     Some(("name", v)) => s.name = clean(v),
@@ -504,7 +544,7 @@ impl Settings {
             Err(err) => crate::log!("invalid hotkeys in {}: {err}; using defaults", path.display()),
         }
         s.relays.retain(|r| !given.contains(r));
-        s
+        Ok(Some(s))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -544,12 +584,40 @@ impl Settings {
         write_atomic(path, text.as_bytes())
     }
 
-    #[cfg(all(windows, win_mac_desktop))]
+    /// The node and each viewer are separate processes. Read under the same
+    /// lock as the write and publish the merged state only after it succeeds.
+    fn update(path: &Path, merge: impl FnOnce(Option<Self>) -> Self) -> Result<Self> {
+        with_file_lock(path, || {
+            let next = merge(Self::try_load(path)?);
+            next.save(path)?;
+            Ok(next)
+        })
+    }
+
+    pub(crate) fn save_node(&mut self, path: &Path) -> Result<()> {
+        // The viewer owns cmd_as_ctrl, including during ordinary lobby saves.
+        *self = Self::update(path, |disk| Self {
+            cmd_as_ctrl: disk.map_or(self.cmd_as_ctrl, |s| s.cmd_as_ctrl),
+            ..self.clone()
+        })?;
+        Ok(())
+    }
+
+    #[cfg(win_mac_desktop)]
     pub(crate) fn save_hotkeys(&mut self, path: &Path, keys: hotkeys::Hotkeys) -> Result<()> {
-        let mut next = self.clone();
-        next.hotkeys = keys;
-        next.save(path)?;
-        *self = next;
+        let saved = Self::update(path, |disk| Self {
+            hotkeys: keys,
+            ..disk.unwrap_or_else(|| self.clone())
+        })?;
+        // Only sync these UI preferences, not unrelated live node policy.
+        self.hotkeys = saved.hotkeys;
+        self.cmd_as_ctrl = saved.cmd_as_ctrl;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    pub(crate) fn save_cmd_as_ctrl(path: &Path, on: bool) -> Result<()> {
+        Self::update(path, |disk| Self { cmd_as_ctrl: on, ..disk.unwrap_or_default() })?;
         Ok(())
     }
 
@@ -754,7 +822,100 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(windows, win_mac_desktop))]
+    fn settings_and_devices_follow_the_data_directory_not_the_key() {
+        let dir = temp("profiles");
+        let base = dir.canonicalize().unwrap();
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(dir.join("settings.txt"), "name=legacy\n").unwrap();
+        for name in ["device.key", "DEVICE.KEY", "./other.key", "other.pem", "other/../custom.key"] {
+            let key = dir.join(name);
+            assert_eq!(settings_path(&key), base.join("settings.txt"));
+            assert_eq!(devices_path(&key), base.join("devices.txt"));
+            assert_eq!(Settings::load(&settings_path(&key)).name, "legacy");
+        }
+        assert_ne!(settings_path(&other.join("device.key")), base.join("settings.txt"));
+        assert_ne!(devices_path(&other.join("device.key")), base.join("devices.txt"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    fn check_reentered_alias(name: &str, relative_key: &str) -> std::io::Result<()> {
+        let root = temp(name).canonicalize()?;
+        std::fs::create_dir_all(root.join("nested/actual"))?;
+        std::os::unix::fs::symlink("nested/actual", root.join("alias"))?;
+        let key = root.join(relative_key);
+        let dir = key.parent().unwrap();
+        let identity = || (data_dir(&key), settings_path(&key), crate::lobby::profile_id(&key));
+        let before = identity();
+
+        std::fs::create_dir(root.join("new"))?;
+        std::fs::create_dir(dir)?;
+        let actual = dir.canonicalize()?;
+        assert_eq!(before, identity());
+        assert_eq!(before.0, actual);
+        assert_eq!(before.1, actual.join("settings.txt"));
+        assert_eq!(before.2, crate::lobby::profile_id(&actual.join("device.key")));
+        std::fs::remove_dir_all(root)
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    #[test]
+    fn missing_parent_then_alias_preserves_profile() -> std::io::Result<()> {
+        check_reentered_alias("reenter-alias", "new/../alias/profile/device.key")
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    #[test]
+    fn missing_parent_then_alias_parent_preserves_profile() -> std::io::Result<()> {
+        check_reentered_alias("reenter-alias-parent", "new/../alias/../profile/device.key")
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    #[test]
+    fn relative_profile_id_survives_directory_creation() -> std::io::Result<()> {
+        let root = temp("pending-profile").canonicalize()?;
+        std::fs::create_dir(root.join("data"))?;
+        std::os::unix::fs::symlink("data", root.join("alias"))?;
+        // Stay in the test process's working directory; other tests run concurrently.
+        let up: PathBuf = std::env::current_dir()?.ancestors().skip(1).map(|_| "..").collect();
+        let key = up.join(root.strip_prefix("/").unwrap()).join("alias/new/profile/device.key");
+        let before = data_dir(&key);
+        let profile = crate::lobby::profile_id(&key);
+        let dir = root.join("data/new/profile");
+        std::fs::create_dir_all(&dir)?;
+        assert_eq!(before, dir.canonicalize()?);
+        assert_eq!(profile, crate::lobby::profile_id(&dir.join("device.key")));
+        std::fs::remove_dir_all(root)
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    #[test]
+    fn lobby_hotkeys_and_viewer_cmd_as_ctrl_survive_each_others_saves() {
+        let dir = temp("viewer-settings");
+        let path = settings_path(&dir.join("device.key"));
+        let mut node = Settings { name: "fixture".into(), ..Settings::default() };
+        node.save(&path).unwrap();
+        let keys = node.hotkeys.with(hotkeys::Action::Quit, None).unwrap();
+
+        // The long-lived node still thinks the preference is off.
+        Settings::save_cmd_as_ctrl(&path, true).unwrap();
+        node.save_hotkeys(&path, keys).unwrap();
+        assert!(node.cmd_as_ctrl);
+        assert_eq!(node.hotkeys, keys);
+        assert_eq!(Settings::load(&path), node);
+
+        Settings::save_cmd_as_ctrl(&path, false).unwrap();
+        assert_eq!(Settings::load(&path).hotkeys, keys);
+        node.name = "renamed".into();
+        node.save_node(&path).unwrap();
+        assert!(!node.cmd_as_ctrl);
+        assert_eq!(Settings::load(&path), node);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(win_mac_desktop)]
     fn hotkeys_failed_save_preserves_current_snapshot() {
         let dir = temp("hotkey-save");
         let path = settings_path(&dir.join("device.key"));

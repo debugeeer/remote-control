@@ -173,7 +173,7 @@ impl Shared {
     }
 
     /// Local UI preference only; never announces a relay or changes host state.
-    #[cfg(all(windows, win_mac_desktop))]
+    #[cfg(win_mac_desktop)]
     pub(super) fn set_hotkeys(&self, keys: crate::hotkeys::Hotkeys) -> Result<String> {
         let mut st = self.st.lock().unwrap();
         st.settings.save_hotkeys(&store::settings_path(&self.opts.key), keys)?;
@@ -200,7 +200,7 @@ impl Shared {
                 }
             }
         }
-        if let Err(e) = st.settings.save(&store::settings_path(&self.opts.key)) {
+        if let Err(e) = st.settings.save_node(&store::settings_path(&self.opts.key)) {
             let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
             let msg = format!("{prefix}{e:#}");
             self.notice(st, msg);

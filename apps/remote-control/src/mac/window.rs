@@ -69,7 +69,7 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
 static CLOSING_DISPLAYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
-/// The host's cursor shapes by id, and the one in use (`None`: hidden).
+/// A missing shape uses the system arrow. Only CursorHidden makes it transparent.
 #[derive(Default)]
 pub(crate) struct Cursors {
     pub shapes: std::collections::HashMap<u32, crate::cursor::CursorImage>,
@@ -80,6 +80,34 @@ pub(crate) struct Cursors {
 }
 
 pub(crate) static CURSORS: Mutex<Option<Cursors>> = Mutex::new(None);
+
+pub(crate) enum CursorChoice {
+    Arrow,
+    Hidden,
+    Image(crate::cursor::CursorImage),
+}
+
+impl Cursors {
+    pub(crate) fn choice(&self) -> CursorChoice {
+        if self.hidden {
+            CursorChoice::Hidden
+        } else if let Some(img) = self.current.and_then(|id| self.shapes.get(&id)) {
+            CursorChoice::Image(img.clone())
+        } else {
+            CursorChoice::Arrow
+        }
+    }
+}
+
+#[test]
+fn unknown_shape_does_not_hide_the_pointer() {
+    let mut cursors = Cursors::default();
+    assert!(matches!(cursors.choice(), CursorChoice::Arrow));
+    cursors.current = Some(37);
+    assert!(matches!(cursors.choice(), CursorChoice::Arrow));
+    cursors.hidden = true;
+    assert!(matches!(cursors.choice(), CursorChoice::Hidden));
+}
 
 pub fn set_preview_mode() {}
 
@@ -301,6 +329,7 @@ fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, m: &Monito
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     *MONITORS.lock().unwrap() = (current, list.to_vec());
+    crate::macviewer::cursor_changed();
     CLOSING_DISPLAYS.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
     if !list.is_empty() {
         NO_DISPLAY.store(false, Ordering::SeqCst);
@@ -326,10 +355,16 @@ pub fn pick_monitor(key: keys::MonitorKey) {
     select_monitor_index(index);
 }
 
-/// The stream changed size: map the pointer for the new size.
+/// Follow the committed layer even while minimized; only invalidate cursor
+/// geometry when the stream dimensions actually change.
 pub fn set_stream(size: (u32, u32)) {
     if let Some(s) = STATE.get() {
-        *s.stream.lock().unwrap() = size;
+        let mut stream = s.stream.lock().unwrap();
+        if *stream == size { return; }
+        *stream = size;
+        drop(stream);
+        log!("stream now {}x{}", size.0, size.1);
+        crate::macviewer::cursor_changed();
     }
 }
 

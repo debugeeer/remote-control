@@ -609,7 +609,7 @@ pub fn run(a: ViewArgs) -> Result<()> {
     crate::i18n::init_from_key(&key);
     crate::theme::init_from_key(&key);
     #[cfg(target_os = "macos")]
-    crate::macviewer::init_keys(crate::store::settings_path(&key));
+    crate::macviewer::init_keys(&key);
     #[cfg(windows)]
     window::init_hotkeys(&key);
     let r = run_inner(&a);

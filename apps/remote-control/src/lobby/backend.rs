@@ -579,11 +579,9 @@ impl Sh {
                 peers.remove(peer);
             }
         }
-        #[cfg(windows)]
         let notify = matches!(event, FileUiEvent::Text { .. });
         queue_file_event(&mut events, event);
         drop(events);
-        #[cfg(windows)]
         if notify { super::tray::notify_text(); }
         self.changed();
     }
@@ -813,8 +811,14 @@ impl Sh {
                             crate::theme::set_axes(s.theme_axes);
                         }
                         if *cur != s {
+                            // This edge is a transfer session, not proof that a file was saved.
+                            #[cfg(target_os = "macos")]
+                            let transfer_started = !cur.files_active && s.files_active
+                                && !text.lines().any(|line| line == "file-text");
                             *cur = s;
                             drop(cur);
+                            #[cfg(target_os = "macos")]
+                            if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
                         }
                     }
@@ -1045,30 +1049,40 @@ impl Backend {
         self.refresh();
     }
 
-    #[cfg(windows)]
     pub(super) fn hotkeys(&self) -> Result<crate::hotkeys::Hotkeys> {
         let fields = self.sh.request("hotkeys")?;
         crate::hotkeys::Hotkeys::parse_fields(&fields.split('\t').collect::<Vec<_>>())
             .map_err(|e| anyhow!(e))
     }
 
-    #[cfg(windows)]
     pub(super) fn set_hotkeys(&self, old: crate::hotkeys::Hotkeys, next: crate::hotkeys::Hotkeys) -> Result<()> {
-        use crate::hotkeys::{Action, win};
-        super::tray::set_boss_key(next.get(Action::Boss))?;
+        use crate::hotkeys::Action;
+        if let Err(e) = super::tray::set_boss_key(next.get(Action::Boss)) {
+            // A startup registration conflict must not block unrelated session settings.
+            if cfg!(windows) || old.get(Action::Boss) != next.get(Action::Boss) {
+                return Err(e);
+            }
+            log!("lobby: global shortcut still unavailable: {e:#}");
+        }
         if let Err(e) = self.sh.request(&format!("set-hotkeys\t{}", next.ipc_fields())) {
             if let Err(rollback) = super::tray::set_boss_key(old.get(Action::Boss)) {
                 return Err(e.context(format!("could not restore previous global shortcut: {rollback}")));
             }
             return Err(e);
         }
-        let hash = win::profile_hash(&self.sh.key);
-        let msg = win::wm_reload_hotkeys();
-        if msg != 0 {
+        #[cfg(target_os = "macos")]
+        super::tray::reload_hotkeys();
+        #[cfg(windows)]
+        {
+            use crate::hotkeys::win;
             use windows::Win32::{Foundation::{LPARAM, WPARAM}, UI::WindowsAndMessaging::PostMessageW};
-            for hwnd in win::enum_session_windows(hash) {
-                if let Err(e) = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(hash as isize)) } {
-                    log!("lobby: shortcut reload notification failed: {e}");
+            let hash = win::profile_hash(&self.sh.key);
+            let msg = win::wm_reload_hotkeys();
+            if msg != 0 {
+                for hwnd in win::enum_session_windows(hash) {
+                    if let Err(e) = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(hash as isize)) } {
+                        log!("lobby: shortcut reload notification failed: {e}");
+                    }
                 }
             }
         }
